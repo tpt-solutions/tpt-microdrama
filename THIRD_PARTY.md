@@ -2,7 +2,7 @@
 
 Generated from the dependency graph with `cargo deny --all-features list`. Regenerate after dependency changes.
 
-Total: 219 crate entries.
+Total: 232 crate entries.
 
 Every dependency is MIT, Apache-2.0 (only as one option of a dual license), BSD, ISC, Zlib, NCSA, Unicode-3.0, CDLA-Permissive-2.0, or BSL-1.0. `deny.toml` enforces this. Dual-licensed crates are used under their permissive option.
 
@@ -10,11 +10,11 @@ A crate appears under every license option its manifest offers, so it can be lis
 
 The `tpt-*` path crates come from the sibling `Open Source` folders and are `MIT OR Apache-2.0`.
 
-Model weights (SD 1.5, AnimateDiff, IP-Adapter) are not listed here. They are not bundled, and their licenses are shown at download time once that code exists.
+Model weights are not listed here. They are not bundled, and the model is not yet chosen (decision 2: open-license weights only). Its license will be shown at download time once that code exists.
 
 Bundled assets: `assets/fonts/NotoSans-Regular.ttf` is under the SIL Open Font License 1.1 (see `assets/fonts/OFL.txt`).
 
-## Apache-2.0 (93)
+## Apache-2.0 (99)
 
 - aes 0.9.4
 - aligned 0.4.3
@@ -79,6 +79,7 @@ Bundled assets: `assets/fonts/NotoSans-Regular.ttf` is under the SIL Open Font L
 - serde 1.0.230
 - serde_core 1.0.230
 - serde_derive 1.0.230
+- serde_json 1.0.157
 - shlex 2.0.1
 - smallvec 1.16.7
 - stable_deref_trait 1.2.1
@@ -87,6 +88,11 @@ Bundled assets: `assets/fonts/NotoSans-Regular.ttf` is under the SIL Open Font L
 - thiserror 2.0.24
 - thiserror-impl 2.0.24
 - tpt-av-cadence-core 0.1.0
+- tpt-av-cadence-flac 0.1.0
+- tpt-av-cadence-mp3 0.1.0
+- tpt-av-cadence-ogg 0.1.0
+- tpt-av-cadence-opus 0.1.0
+- tpt-av-cadence-vorbis 0.1.0
 - tpt-av-cadence-wav 0.1.0
 - tpt-kinetix-av1 0.3.0
 - tpt-kinetix-core 0.3.0
@@ -131,7 +137,7 @@ Bundled assets: `assets/fonts/NotoSans-Regular.ttf` is under the SIL Open Font L
 - r-efi 5.3.0
 - r-efi 7.2.0
 
-## MIT (112)
+## MIT (119)
 
 - aes 0.9.4
 - aligned 0.4.3
@@ -210,6 +216,7 @@ Bundled assets: `assets/fonts/NotoSans-Regular.ttf` is under the SIL Open Font L
 - serde 1.0.230
 - serde_core 1.0.230
 - serde_derive 1.0.230
+- serde_json 1.0.157
 - serde_yaml_ng 0.10.0
 - shlex 2.0.1
 - simd_helpers 0.1.1
@@ -221,6 +228,11 @@ Bundled assets: `assets/fonts/NotoSans-Regular.ttf` is under the SIL Open Font L
 - thiserror 2.0.24
 - thiserror-impl 2.0.24
 - tpt-av-cadence-core 0.1.0
+- tpt-av-cadence-flac 0.1.0
+- tpt-av-cadence-mp3 0.1.0
+- tpt-av-cadence-ogg 0.1.0
+- tpt-av-cadence-opus 0.1.0
+- tpt-av-cadence-vorbis 0.1.0
 - tpt-av-cadence-wav 0.1.0
 - tpt-kinetix-av1 0.3.0
 - tpt-kinetix-core 0.3.0
@@ -245,6 +257,7 @@ Bundled assets: `assets/fonts/NotoSans-Regular.ttf` is under the SIL Open Font L
 - wit-bindgen 0.57.1
 - y4m 0.8.0
 - zerocopy 0.8.66
+- zmij 1.0.23
 
 ## NCSA (1)
 
@@ -262,4 +275,3 @@ Bundled assets: `assets/fonts/NotoSans-Regular.ttf` is under the SIL Open Font L
 ## Zlib (1)
 
 - bytemuck 1.25.2
-

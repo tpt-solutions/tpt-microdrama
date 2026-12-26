@@ -9,7 +9,9 @@ Legend: `[x]` done and checked, `[~]` partly done (the note says what is missing
 - [x] License: dual `MIT OR Apache-2.0`, copyright holder "TPT Solutions"
 - [x] Dependencies: permissive only. Apache-2.0-only and MPL-2.0 are banned. Dual MIT/Apache crates are allowed.
 - [x] Export codec: AV1 via `rav1e` (BSD-2-Clause), not H.264. Replaces the spec's H.264 wording.
-- [x] Model weights (SD 1.5, AnimateDiff, IP-Adapter): downloaded at runtime, never bundled. The app shows their license on first run.
+- [x] Model weights: downloaded at runtime, never bundled. The app shows their license on first run.
+- [x] **Decision 1 (option B): drop wgpu, use raw Vulkan through `ash` (MIT OR Apache-2.0).** Compute shaders are GLSL, compiled ahead of time to SPIR-V with `glslc` (Vulkan SDK). `glslc` is a build tool, not a Cargo dependency. The `.comp` and `.spv` files are committed, so `cargo build` does not need the SDK. wgpu's tree has Apache-2.0-only crates (`codespan-reporting`, `spirv`, the GL stack), so it is out.
+- [x] **Decision 2: open-source model weights only.** Nothing under a restrictive license (e.g. CreativeML OpenRAIL-M, FLUX non-commercial). The model itself is still open (Phase 3).
 - [x] Scope: vertical slice first, including diffusion (see Risks).
 - [x] Platform: Windows first, CLI first. egui UI comes after the slice. Linux stays buildable.
 - [x] Hardware: RTX 3050 (8 GB) only for v1. Other 8 GB GPU profiles come later.
@@ -38,7 +40,8 @@ Legend: `[x]` done and checked, `[~]` partly done (the note says what is missing
 - [x] Glyph loading and rasterisation. Outline flattening and 4x4 supersampled fill live in `src/typesetter.rs`, cached per glyph. Done here because tpt-text's spec excludes rasterisation.
 - [x] Karaoke-style highlight timing (`karaoke_timings`, `active_word`), tested.
 - [~] Render text onto GPU textures via tpt-kinetix. **Not done.** Text is drawn on the CPU into RGBA frames. The GPU path comes with the GPU pipeline.
-- [x] Unit tests. [~] Visual golden test: not done. A sample frame was checked by eye (`output/frame15.png`, subtitle centred with the active word highlighted).
+- [x] Unit tests.
+- [x] Visual golden test (CPU): `subtitle_frame_matches_golden_hash` compares the sample subtitle frame to a stored hash, and `subtitle_block_is_horizontally_centred` checks the centre. The hash came from a frame checked by eye earlier (`output/frame15.png`). Update the constant only after checking a new frame by eye.
 
 ## Phase 2: Core skeleton
 
@@ -50,36 +53,50 @@ Legend: `[x]` done and checked, `[~]` partly done (the note says what is missing
 
 ## Phase 3: Diffusion (highest risk)
 
-**Not started.** The render command stops with a clear message unless `--placeholder` is given.
+**Not built.** The render command stops with a clear message unless `--placeholder` is given. Spikes are done, but no model is chosen.
 
-Spike done: [docs/spike-phase3-gpu.md](docs/spike-phase3-gpu.md), code in [spike/gpu-probe](spike/gpu-probe).
+Spikes: [docs/spike-phase3-gpu.md](docs/spike-phase3-gpu.md) (wgpu, superseded by option B), [spike/gpu-probe](spike/gpu-probe) (wgpu, reference only), [spike/vk-probe](spike/vk-probe) (Vulkan via `ash`, option B, committed `a13ad9a`).
 
-- [x] Spike: WGSL on the RTX 3050 works in f16 on wgpu 31. A tuned f32 GEMM reaches 1.7 TFLOP/s.
-- [ ] **Decision needed:** wgpu brings in Apache-2.0-only crates (`codespan-reporting`, `spirv`, and the GL stack). Allow them as a named exception, or move to raw Vulkan. The spike assumes an exception. See the spike doc.
-- [ ] Packed-f16 register-blocked GEMM (the f16 path is not faster yet)
-- [ ] Implicit-GEMM 3x3 convolution, measured on SD 1.5 layer shapes
-- [ ] Load SD 1.5 weights (safetensors), with runtime download and license prompt. Needs approval first: about 4 GB, use-restricted license.
-- [ ] FP16 UNet WGSL compute shaders in `src/diffusion/unet.rs`
-- [ ] VAE latent decode in `src/diffusion/vae.rs`
-- [ ] AnimateDiff motion module
-- [ ] IP-Adapter embedding injection into the UNet shader (character identity)
-- [ ] Layer swapping to stay within 4 GB for the model
+- [x] Spike: WGSL on wgpu 31 works in f16 on the RTX 3050. Superseded by option B.
+- [x] Spike: Vulkan f32 register-blocked GEMM, 2.41 TFLOP/s at 2048³, matches the CPU (`spike/vk-probe`).
+- [x] Spike: f16 GEMM via `VK_KHR_cooperative_matrix` (tensor cores), 3.27 TFLOP/s at 2048³, matches the CPU on f16-rounded inputs. No shared-memory tiling yet.
+- [x] Tune the cooperative-matrix GEMM (`shaders/gemm_coopmat_f16_tiled.comp`): 64x64 shared-memory block, four 32-lane subgroups each with four 16x16 f32 accumulators. **8.47 TFLOP/s** at 2048³, against 3.13 to 3.27 untiled and 2.34 to 2.41 scalar f32. Correct to 2.4e-6 at 128³. It assumes a subgroup size of 32, which is true on the RTX 3050. Other GPUs need a check before the Later items.
+- [x] Packed-f16 register-blocked GEMM: superseded by the tiled cooperative-matrix kernel above.
+- [ ] Implicit-GEMM 3x3 convolution, measured on the chosen model's layer shapes
+- [x] **Decision (you, 2026-12-26): FLUX.2 klein 4B** (`black-forest-labs/FLUX.2-klein-4B`, Apache-2.0). The other candidates are not pursued. Earlier analysis:  Verify each candidate's license and its size at 8 GB on the Hugging Face model card first. Verified on the official model cards (read 2026-12-26; no downloads). FLUX.2 klein 4B (`black-forest-labs/FLUX.2-klein-4B`): Apache-2.0 for the 4B only, 4B rectified-flow transformer, root safetensors 7.75 GB, card says about 13 GB VRAM, text-encoder size not shown. Z-Image-Turbo (`Tongyi-MAI/Z-Image-Turbo`): Apache-2.0, 6B DiT, repo 32.9 GB, card says it fits 16 GB, component sizes not shown. MOSS-Image-Base (`OpenMOSS-Team/MOSS-Image-Base`): Apache-2.0, 5B, repo 27.2 GB, text encoder not named, needs trust_remote_code. HiDream-O1-Image (`HiDream-ai/HiDream-O1-Image`): MIT, 8B per card (9B per widget), shards total 35.2 GB, pixel-space, no VRAM figure. Excluded: FLUX.2 klein 9B (non-commercial license). Excluded: FLUX.2 [dev] and other FLUX non-commercial licenses, Ideogram weights (non-commercial). Qwen-Image is Apache-2.0 but too large at bf16 for 8 GB. The candidates are transformer or flow models, not UNets, so the SD-era plan does not apply.
+- [x] Download the model's weights to `models/flux2-klein-4b/` (git-ignored, 16 GB). The choice of FLUX.2 klein 4B was taken as approval for this download. File sizes match the repo, and the safetensors headers were checked:
+  - Transformer: 3.88B params, BF16, 7.75 GB. 5 double-stream and 20 single-stream blocks, as in its config.
+  - Text encoder: Qwen3 (`Qwen3ForCausalLM`, hidden 2560, 36 layers), about 4.02B params, BF16, 8.05 GB.
+  - VAE: `AutoencoderKLFlux2`, 84M params, BF16, 168 MB.
+- [x] Safetensors reader (`src/safetensors.rs`): header parsed up front, tensor bytes read on demand, offsets and dtypes validated, tested on synthetic files.
+- [x] FLUX.2 transformer check (`src/flux2.rs`): expected names and shapes are derived from `transformer/config.json`. The check is exact (missing, extra, wrong shape, or wrong dtype fails). It passes on the real 169-tensor file, with a test that runs only when the file is present.
+- [x] Python test references (approved 2026-12-27; test tooling only, see `tools/refgen/`). Generated into `models/flux2-klein-4b/refs/` (git-ignored):
+  - `text_encoder_courier.safetensors`: diffusers' own prompt encoding for "A courier arrives at a rainy station at night". Token ids, attention mask (21 real tokens, padded to 512), and prompt embeddings `(1, 512, 7680)` from layers 9, 18 and 27.
+  - `transformer_256_t500.safetensors`: one transformer forward pass on fixed-seed latents (seed 1234, 256x256, 256 tokens, timestep 0.5), with inputs and output.
+- [ ] **Licensing constraint for the Rust tokenizer.** The `tokenizers` crate is Apache-2.0 only, so it is not allowed. Write a small byte-level BPE reader for Qwen's `tokenizer.json`, and check it against the reference token ids.
+- [ ] Next: a Vulkan buffer loader for the transformer and text-encoder weights (staged, one at a time), the Qwen3 tokenizer, then the text-encoder forward pass. Each stage is checked against the references above.
+- [ ] **8 GB budget (blocker for the forward pass).** The BF16 transformer alone is 7.75 GB, and the BF16 text encoder is 8.05 GB, so they cannot be resident together. Plan: encode the prompt with the text encoder first, free it, then run the transformer. The transformer's activations also need room. Evaluate FP8 transformer weights (about 3.9 GB) against quality. The text encoder can be quantized or run on the CPU.
+- [ ] Forward-pass compute in Vulkan SPIR-V shaders in `src/diffusion/` (replaces the earlier WGSL UNet plan)
+- [ ] Decoder for the chosen model's latents in `src/diffusion/vae.rs`
+- [ ] Character-consistency method for the chosen model (replaces the IP-Adapter and AnimateDiff items). Video motion models are not researched yet.
+- [ ] Quantization or layer swapping to fit the chosen model in the VRAM budget
 - [ ] Benchmark on RTX 3050 8 GB: target about 45 s per 2 s clip, peak VRAM about 6.5 GB
 
 ## Phase 4: Post-production
 
 - [~] `post_prod/colorist.rs`: LUT application. **Done on the CPU** (`src/colorist.rs`, trilinear `.cube`), not on the GPU, and tpt-colour is not used.
 - [x] `post_prod/typesetter.rs`: karaoke subtitles via tpt-text layout
-- [~] `post_prod/mixer.rs`: voiceover and music with auto-ducking via `tpt-av-cadence-wav`. **Not done:** SFX (no SFX input exists in the script yet), and only 48 kHz WAV input (no resampler).
-- [~] Replace symphonia with tpt-cadence decoders. **Only WAV is wired.** FLAC, MP3, Opus, and Vorbis are not used yet, so their crates are not in `Cargo.toml`. AAC is excluded.
-- [~] Replace symphonia's container work with tpt-kinetix-demux. **Not wired:** the pipeline reads no container input yet.
+- [x] `post_prod/mixer.rs`: voiceover, music, and SFX with auto-ducking (SFX ducks at half the music's depth). SFX input is `clips[].sfx`.
+- [x] Replace symphonia with tpt-cadence decoders: WAV, FLAC, MP3, Opus (Ogg), and Vorbis (Ogg). Format is detected from the file's bytes. AAC is rejected by name. Tested with real files at 44.1, 22.05, 48, and 32 kHz (`cargo test` and a full render).
+- [x] Resampling to 48 kHz: windowed-sinc (`src/resample.rs`), tested for length, DC level, and a 1 kHz tone's frequency and amplitude.
+- [x] Replace symphonia's container work: closed without tpt-kinetix-demux. The pipeline takes no video container input, and Ogg is demuxed inside the tpt-av-cadence crates. Revisit if video input is added.
 - [x] Remove symphonia from the dependency tree (`cargo tree -i symphonia` finds nothing)
 
 ## Phase 5: Export
 
 - [x] AV1 encode through tpt-kinetix-av1 with tile, thread, and speed tuning (`src/export.rs`, `EncodeTuning`)
 - [x] Benchmark at 1080x1920 on this machine (numbers in the README). The 320x240 snapshot is superseded.
-- [ ] Upscale SD 1.5 output to 1080p with a GPU upscaler in tpt-kinetix. **Not started:** there is no diffusion output to upscale yet.
+- [ ] Upscale the diffusion output to 1080p with a GPU upscaler (Vulkan compute, not wgpu). **Not started:** there is no diffusion output to upscale yet.
 - [x] Sweep speed presets, tile counts, and thread counts on this machine. [~] Quality is not measured on real footage, so the "fastest acceptable quality" choice is not validated.
 - [x] MP4 muxing with an `av01` track. **Uses `tpt-kinetix-mux` (`Mp4Writer`)**, not the `mp4` crate. The `av1C` config comes from the encoder's sequence header. Verified with ffprobe and a full decode.
 - [~] Inject title, description, and tags metadata. Title and tags show in ffprobe. Description is written (`©des`) but ffprobe does not show it. See the Risks section on YouTube.
@@ -100,7 +117,7 @@ Spike done: [docs/spike-phase3-gpu.md](docs/spike-phase3-gpu.md), code in [spike
 
 ## Later (after the vertical slice)
 
-- [ ] Other 8 GB GPU profiles: minimum spec, a `SHADER_F16` startup check, and tests on a non-NVIDIA card
+- [ ] Other 8 GB GPU profiles: minimum spec, a `shaderFloat16` and cooperative-matrix startup check (Vulkan), and tests on a non-NVIDIA card
 - [ ] egui native UI (tpt-appfront)
 - [ ] Linux and macOS builds
 - [ ] Hardware-assisted encoding paths (none exist for the RTX 3050)
@@ -109,10 +126,11 @@ Spike done: [docs/spike-phase3-gpu.md](docs/spike-phase3-gpu.md), code in [spike
 
 - **Diffusion (Phase 3) is not built.** It is the largest risk, and nothing in this file's Phase 3 is done. The placeholder generator is for pipeline tests only and does not produce character footage.
 - **Real-time export.** At speed 6 with tuning, encoding is about 0.10 s per frame at 1080x1920. That is roughly 3x slower than 30 fps. The spec's "real-time export" target is not met.
-- **AAC is excluded.** Voiceover and SFX must be WAV, FLAC, MP3, Opus, or Vorbis. Only WAV is wired so far.
+- **AAC is excluded.** Voiceover, music, and SFX must be WAV, FLAC, MP3, Opus, or Vorbis. All five are wired. AAC files are rejected with a licensing error.
 - **Audio is not in the MP4.** The mix is written to a separate WAV. Putting audio in the MP4 needs a codec decision: AAC is excluded, and Opus-in-MP4 is not verified for YouTube.
 - **YouTube and embedded metadata.** YouTube sets its title and description from the upload form or the API, not from MP4 metadata. The embedded tags mainly help other tools. The spec's "metadata injection for YouTube optimization" will not do what it implies. Decide whether to drop it or send metadata through the YouTube API.
 - **rav1e build requirements.** The `asm` feature needs NASM on `PATH`. Builds without NASM fail. The README documents this.
 - **Quality is unmeasured.** The speed presets and tile layouts were compared on a gradient. Real footage may change the choice.
-- **SD 1.5 weights are CreativeML OpenRAIL-M**, which has use restrictions. The runtime-download approach keeps them out of the repo, but users must accept the terms.
+- **Model choice is open.** SD 1.5 (CreativeML OpenRAIL-M) is excluded by decision 2. No replacement is chosen, and the candidate licenses and sizes are not yet verified on their model cards.
+- **Shader build.** Shaders are compiled to SPIR-V with `glslc` (Vulkan SDK). Changing a `.comp` file means rebuilding its `.spv` and committing both.
 - **8 GB VRAM budget.** The 6.5 GiB ceiling is enforced for buffers the pipeline allocates. It has not been measured against a real diffusion model.

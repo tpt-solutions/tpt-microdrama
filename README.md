@@ -45,8 +45,12 @@ See [examples/sample/script.yaml](examples/sample/script.yaml). Key fields:
 - `clips[].duration_s` (default 2.0, at most 60).
 - `clips[].dialogue[]`: subtitle lines with `start_s` and `end_s` relative to
   the clip. Words are highlighted in karaoke style as they are sung.
-- `clips[].voiceover`, `clips[].music`: 48 kHz WAV files. Music ducks under
-  the voiceover. Other sample rates are rejected. AAC is excluded entirely.
+- `clips[].voiceover`, `clips[].music`, `clips[].sfx`: audio files in WAV,
+  FLAC, MP3, Opus (in Ogg), or Vorbis (in Ogg), at any sample rate. Input is
+  resampled to 48 kHz. The voiceover plays at full level, the music is ducked
+  under it, and the SFX sits lower and ducks at half the music's depth. The
+  format is detected from the file contents, not the extension. AAC is excluded
+  entirely and is rejected by name.
 - `clips[].lut`: a `.cube` 3D LUT, applied before subtitles.
 - `font`: a TTF or OTF file, required when any clip has dialogue.
 
@@ -55,7 +59,7 @@ See [examples/sample/script.yaml](examples/sample/script.yaml). Key fields:
 1. Parse and validate the script.
 2. For each clip, generate frames (placeholder for now), apply the LUT, draw
    subtitles with `tpt-text` layout, and encode each frame as it streams.
-3. Mix voiceover and music per clip, and write the mix WAV.
+3. Mix voiceover, music and SFX per clip, and write the mix WAV.
 4. Mux the AV1 video into an MP4 with an `av01` track and metadata.
 
 Memory use is tracked against a 6.5 GiB ceiling (`buffers.rs`). Frames
@@ -115,10 +119,13 @@ Copyright TPT Solutions. Third-party licenses are listed in
 
 ## Model weights
 
-Diffusion model weights (SD 1.5, AnimateDiff, IP-Adapter) are not bundled and
-are not MIT or Apache. They will be downloaded at runtime, with their
-licenses shown before download. SD 1.5 is under CreativeML OpenRAIL-M,
-which has use restrictions. This is not implemented yet.
+Diffusion model weights are not bundled. They will be downloaded at runtime,
+with their licenses shown before download.
+
+Only open-license weights are used (decision 2). SD 1.5 with AnimateDiff and
+IP-Adapter is not used, because its CreativeML OpenRAIL-M license has use
+restrictions. The replacement model is not chosen yet, and this is not
+implemented.
 
 ## Hardware notes
 

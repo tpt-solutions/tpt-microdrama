@@ -8,7 +8,7 @@ Core Stack: tpt-kinetix, tpt-cadence, tpt-media, tpt-appfront, tpt-colour, tpt-t
 1. Executive Summary
 tpt-microdrama is a high-performance, local-first orchestration engine for generating AI-driven vertical short dramas. It transforms text scripts into YouTube-ready MP4s by leveraging a pure-Rust, zero-copy media pipeline. It is designed to run efficiently on consumer hardware (8GB VRAM) while maintaining a strict permissive license footprint (MIT or Apache-2.0).
 2. Core Principles
-Pure Rust & Permissive-Only: No Python, no PyTorch, no Apache-only ML frameworks. All inference is handled via custom WGSL shaders or MIT/Apache-2.0 dual-licensed crates. AAC is excluded entirely for licensing reasons.
+Pure Rust & Permissive-Only: No Python, no PyTorch, no Apache-only ML frameworks in the product. The exception is test tooling: Python with diffusers may generate reference outputs for golden tests (tools/refgen/, approved 2026-12-27). It is never a runtime dependency. All inference is handled via custom Vulkan compute shaders (written in GLSL, compiled ahead of time to SPIR-V with glslc, and run through the MIT OR Apache-2.0 `ash` crate) or other MIT/Apache-2.0 dual-licensed crates. wgpu is not used: its dependency tree pulls in Apache-2.0-only crates. AAC is excluded entirely for licensing reasons.
 Zero-Copy Pipeline: Data remains in GPU memory (tpt-kinetix textures) from generation through post-production until the final encode.
 Memory-Safe Orchestration: Uses a "Ping-Pong" buffer system to ensure VRAM usage never exceeds 6.5GB on an 8GB card.
 End-to-End Automation: Handles character consistency, color grading, audio mixing, subtitling, and metadata injection automatically.
@@ -19,8 +19,8 @@ tpt-microdrama/
 ├── src/
 │   ├── lib.rs          # Public API
 │   ├── pipeline.rs     # Main state machine
-│   ├── diffusion/      # tpt-diffusion (Custom SD 1.5 runner)
-│   │   ├── unet.rs     # WGSL compute shaders
+│   ├── diffusion/      # tpt-diffusion (custom runner for an open-license model, see 4.1)
+│   │   ├── unet.rs     # Vulkan compute shaders (GLSL source, SPIR-V binaries)
 │   │   └── vae.rs      # Latent space decoding
 │   ├── post_prod/
 │   │   ├── colorist.rs # tpt-colour LUT application
@@ -32,7 +32,7 @@ tpt-microdrama/
 └── examples/           # Sample scripts
 
 3.2 Key Dependencies (Permissive: MIT or Apache-2.0 dual)
-tpt-kinetix: GPU texture management and compute shaders (via wgpu MIT path). AV1 encode via tpt-kinetix-av1 (rav1e, BSD-2-Clause). Container demux via tpt-kinetix-demux (MP4, MKV, MPEG-TS, OGG).
+tpt-kinetix: GPU texture management. GPU compute for the engine uses raw Vulkan through `ash` (MIT OR Apache-2.0), not wgpu. AV1 encode via tpt-kinetix-av1 (rav1e, BSD-2-Clause). Container demux via tpt-kinetix-demux (MP4, MKV, MPEG-TS, OGG).
 tpt-cadence: Pure Rust audio decode/encode (WAV, FLAC, MP3, Opus, Vorbis, Ogg). Replaces symphonia. AAC excluded.
 tpt-media: Pure Rust MP4 muxing (tpt-media-format).
 tpt-appfront: Native UI shell (egui, winit MIT path).
@@ -41,9 +41,9 @@ tpt-text: Hardware-accelerated glyph rendering.
 4. Functional Modules
 4.1 The Diffusion Engine (tpt-diffusion)
 Purpose: Generates raw video frames from text prompts.
-Model: Specialized SD 1.5 + AnimateDiff runner.
-Optimization: Uses FP16 precision and Layer Swapping to fit within 4GB VRAM, leaving room for post-production buffers.
-Consistency: Integrates IP-Adapter embeddings directly into the WGSL UNet shader to maintain character identity.
+Model: FLUX.2 klein 4B (Black Forest Labs, Apache-2.0, 4B rectified-flow transformer, Qwen3 text encoder, FLUX.2 VAE). Only open-license weights are used (decision 2), so SD 1.5 + AnimateDiff (CreativeML OpenRAIL-M) is excluded. The bf16 transformer (7.75 GB) and text encoder (8.05 GB) cannot both fit in 8 GB, so they run in stages, and FP8 transformer weights are to be evaluated.
+Optimization: Uses FP16 (or quantized) weights and layer swapping so the model fits its VRAM share, leaving room for post-production buffers. The model budget is re-derived for the chosen model.
+Consistency: A character-identity method that suits the chosen model, applied in the Vulkan compute path to maintain character identity. The method is chosen with the model.
 4.2 The Post-Production Suite
 Colorist (tpt-colour): Applies cinematic LUTs to unify the visual style across all clips.
 Typesetter (tpt-text): Burns animated, "karaoke-style" subtitles directly onto GPU textures.
@@ -59,11 +59,11 @@ Export Speed: To be measured at 1080x1920 on the target CPU. Real-time export is
 License: 100% permissive (MIT OR Apache-2.0) dependency tree, enforced by cargo-deny.
 6. Workflow Example
 Input: User provides script.yaml and a character description.
-Generation: tpt-diffusion generates raw clips using IP-Adapter for consistency.
+Generation: tpt-diffusion generates raw clips with the chosen open-license model and its character-consistency method.
 Enhancement: tpt-kinetix applies upscaling and LUTs in-GPU.
 Audio/Subs: tpt-cadence mixes audio; tpt-text renders subtitles.
 Output: tpt-media muxes everything into episode_01.mp4 with metadata.
 7. Why This Is Unique
 Legal Purity: Unlike ComfyUI or Stable Diffusion WebUI, this tool has no Apache-only, GPL, or MPL contamination. Model weights are downloaded at runtime and never bundled.
-Hardware Efficiency: Custom WGSL shaders are optimized specifically for the RTX 3050's architecture.
+Hardware Efficiency: Custom Vulkan SPIR-V compute shaders target the RTX 3050, including its f16 cooperative-matrix (tensor core) path.
 Integrated Ecosystem: Leverages your existing tpt crates for a unified, memory-safe experience.
