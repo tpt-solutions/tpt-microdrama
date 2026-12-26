@@ -17,7 +17,7 @@ Source of truth: [spec.txt](spec.txt). Tick items as they finish.
 - [x] Encoder speed: tuned rav1e through tpt-kinetix-av1 (pure Rust, no new deps). SVT-AV1 is not used.
 - [x] AAC: excluded entirely (licensing). No decode, no encode.
 - [x] GPU AV1 encode: not available. RTX 3050 has NVDEC AV1 decode only, no NVENC AV1 encode. Encoding is CPU-only.
-- [ ] Output resolution: 1080p. Confirm orientation: 1080x1920 (9:16 vertical, matching the spec's "vertical short dramas") or 1920x1080 (landscape).
+- [x] Output resolution: 1080x1920 (9:16 vertical), confirmed.
 
 ## Phase 0: Housekeeping
 
