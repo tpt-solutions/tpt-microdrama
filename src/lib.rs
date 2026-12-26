@@ -17,6 +17,7 @@ pub mod flux2;
 pub mod frame;
 pub mod mixer;
 pub mod pipeline;
+pub mod qwen3;
 pub mod resample;
 pub mod safetensors;
 pub mod script;
