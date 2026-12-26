@@ -52,7 +52,13 @@ Legend: `[x]` done and checked, `[~]` partly done (the note says what is missing
 
 **Not started.** The render command stops with a clear message unless `--placeholder` is given.
 
-- [ ] Load SD 1.5 weights (safetensors), with runtime download and license prompt
+Spike done: [docs/spike-phase3-gpu.md](docs/spike-phase3-gpu.md), code in [spike/gpu-probe](spike/gpu-probe).
+
+- [x] Spike: WGSL on the RTX 3050 works in f16 on wgpu 31. A tuned f32 GEMM reaches 1.7 TFLOP/s.
+- [ ] **Decision needed:** wgpu brings in Apache-2.0-only crates (`codespan-reporting`, `spirv`, and the GL stack). Allow them as a named exception, or move to raw Vulkan. The spike assumes an exception. See the spike doc.
+- [ ] Packed-f16 register-blocked GEMM (the f16 path is not faster yet)
+- [ ] Implicit-GEMM 3x3 convolution, measured on SD 1.5 layer shapes
+- [ ] Load SD 1.5 weights (safetensors), with runtime download and license prompt. Needs approval first: about 4 GB, use-restricted license.
 - [ ] FP16 UNet WGSL compute shaders in `src/diffusion/unet.rs`
 - [ ] VAE latent decode in `src/diffusion/vae.rs`
 - [ ] AnimateDiff motion module
