@@ -20,6 +20,7 @@ pub mod pipeline;
 pub mod resample;
 pub mod safetensors;
 pub mod script;
+pub mod tokenizer;
 pub mod typesetter;
 
 pub use error::{Error, Result};
