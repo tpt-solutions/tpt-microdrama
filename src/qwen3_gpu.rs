@@ -10,6 +10,12 @@ use crate::error::Result;
 use crate::gpu::{Buf, Gpu, Ops};
 use crate::qwen3::{Config, Weights};
 
+/// Uploads one projection weight as raw bf16. The GEMM kernel widens it on the device.
+fn load_bf16(gpu: &Gpu, weights: &Weights, name: &str) -> Result<Buf> {
+    let (bytes, _) = weights.bf16_bytes(name)?;
+    gpu.upload_bytes(&bytes)
+}
+
 /// Uploads one named weight as f32.
 fn load(gpu: &Gpu, weights: &Weights, name: &str) -> Result<Buf> {
     let (values, _) = weights.f32(name)?;
@@ -75,13 +81,13 @@ fn block(gpu: &Gpu, ops: &Ops, weights: &Weights, c: &Config, l: usize, x: Buf, 
     let hn = ops.rmsnorm(gpu, &x, seq, h, &ln1, c.rms_norm_eps)?;
     gpu.free(ln1);
 
-    let wq = load(gpu, weights, &name("self_attn.q_proj.weight"))?;
+    let wq = load_bf16(gpu, weights, &name("self_attn.q_proj.weight"))?;
     let q = ops.gemm(gpu, &hn, seq, &wq, nh * hd, h)?;
     gpu.free(wq);
-    let wk = load(gpu, weights, &name("self_attn.k_proj.weight"))?;
+    let wk = load_bf16(gpu, weights, &name("self_attn.k_proj.weight"))?;
     let k = ops.gemm(gpu, &hn, seq, &wk, nkv * hd, h)?;
     gpu.free(wk);
-    let wv = load(gpu, weights, &name("self_attn.v_proj.weight"))?;
+    let wv = load_bf16(gpu, weights, &name("self_attn.v_proj.weight"))?;
     let v = ops.gemm(gpu, &hn, seq, &wv, nkv * hd, h)?;
     gpu.free(wv);
     gpu.free(hn);
@@ -104,7 +110,7 @@ fn block(gpu: &Gpu, ops: &Ops, weights: &Weights, c: &Config, l: usize, x: Buf, 
     gpu.free(v);
 
     // Output projection and residual add.
-    let wo = load(gpu, weights, &name("self_attn.o_proj.weight"))?;
+    let wo = load_bf16(gpu, weights, &name("self_attn.o_proj.weight"))?;
     let o = ops.gemm(gpu, &attn, seq, &wo, h, nh * hd)?;
     gpu.free(wo);
     gpu.free(attn);
@@ -115,16 +121,16 @@ fn block(gpu: &Gpu, ops: &Ops, weights: &Weights, c: &Config, l: usize, x: Buf, 
     let ln2 = load(gpu, weights, &name("post_attention_layernorm.weight"))?;
     let hn2 = ops.rmsnorm(gpu, &x, seq, h, &ln2, c.rms_norm_eps)?;
     gpu.free(ln2);
-    let wg = load(gpu, weights, &name("mlp.gate_proj.weight"))?;
+    let wg = load_bf16(gpu, weights, &name("mlp.gate_proj.weight"))?;
     let gate = ops.gemm(gpu, &hn2, seq, &wg, inter, h)?;
     gpu.free(wg);
-    let wu = load(gpu, weights, &name("mlp.up_proj.weight"))?;
+    let wu = load_bf16(gpu, weights, &name("mlp.up_proj.weight"))?;
     let up = ops.gemm(gpu, &hn2, seq, &wu, inter, h)?;
     gpu.free(wu);
     gpu.free(hn2);
     ops.silu_mul(gpu, &gate, &up, seq * inter)?;
     gpu.free(up);
-    let wd = load(gpu, weights, &name("mlp.down_proj.weight"))?;
+    let wd = load_bf16(gpu, weights, &name("mlp.down_proj.weight"))?;
     let down = ops.gemm(gpu, &gate, seq, &wd, h, inter)?;
     gpu.free(wd);
     gpu.free(gate);

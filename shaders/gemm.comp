@@ -1,14 +1,22 @@
 #version 450
-// C[M,N] = A[M,K] * W[N,K]^T. W is a row-major weight [out, in], as PyTorch stores it.
+// C[M,N] = A[M,K] * W[N,K]^T with W stored as raw bf16, two values per 32-bit word,
+// the lower-addressed value in the low half (little-endian). Widened to f32 in
+// registers, so the weight never needs a host-side conversion or a second copy.
 // Tiled 16x16 in shared memory; out-of-range loads are zero.
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(std430, binding = 0) readonly buffer BufA { float a[]; };
-layout(std430, binding = 1) readonly buffer BufW { float w[]; };
+layout(std430, binding = 1) readonly buffer BufW { uint w[]; };
 layout(std430, binding = 2) writeonly buffer BufC { float c[]; };
 layout(push_constant) uniform P { uint M; uint N; uint K; } p;
 
 shared float As[16][16];
 shared float Bs[16][16];
+
+float bf16_at(uint e) {
+    uint word = w[e >> 1u];
+    uint bits = (e & 1u) == 0u ? (word & 0xffffu) : (word >> 16u);
+    return uintBitsToFloat(bits << 16u);
+}
 
 void main() {
     uint row = gl_GlobalInvocationID.y;
@@ -20,7 +28,7 @@ void main() {
         uint ak = t + lc;
         As[lr][lc] = (row < p.M && ak < p.K) ? a[row * p.K + ak] : 0.0;
         uint wk = t + lr;
-        Bs[lr][lc] = (col < p.N && wk < p.K) ? w[col * p.K + wk] : 0.0;
+        Bs[lr][lc] = (col < p.N && wk < p.K) ? bf16_at(col * p.K + wk) : 0.0;
         barrier();
         for (uint k = 0u; k < 16u; ++k) {
             acc += As[lr][k] * Bs[k][lc];

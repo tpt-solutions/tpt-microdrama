@@ -187,7 +187,14 @@ impl Gpu {
 
     /// Uploads f32 values to a new device-local buffer through a staging buffer.
     pub fn upload_f32(&self, values: &[f32]) -> Result<Buf> {
-        let bytes = (values.len() * 4) as u64;
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.upload_bytes(&bytes)
+    }
+
+    /// Uploads raw bytes to a new device-local buffer through a staging buffer.
+    /// The bytes are copied as they are; the kernel decides how to read them.
+    pub fn upload_bytes(&self, data: &[u8]) -> Result<Buf> {
+        let bytes = data.len() as u64;
         let staging = self.alloc(
             bytes,
             vk::BufferUsageFlags::TRANSFER_SRC,
@@ -197,8 +204,8 @@ impl Gpu {
             let p = self
                 .device
                 .map_memory(staging.memory, 0, bytes, vk::MemoryMapFlags::empty())
-                .map_err(|e| vk_err("map_memory", e))? as *mut f32;
-            std::ptr::copy_nonoverlapping(values.as_ptr(), p, values.len());
+                .map_err(|e| vk_err("map_memory", e))? as *mut u8;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
             self.device.unmap_memory(staging.memory);
         }
         let dst = self.alloc(
@@ -443,7 +450,7 @@ impl Ops {
         self.add.destroy(gpu);
     }
 
-    /// `C[rows, out] = A[rows, in] * W[out, in]^T`.
+    /// `C[rows, out] = A[rows, in] * W[out, in]^T`, where W is raw bf16 (see [`Gpu::upload_bytes`]).
     pub fn gemm(&self, gpu: &Gpu, a: &Buf, rows: usize, w: &Buf, out: usize, inp: usize) -> Result<Buf> {
         let c = gpu.alloc_f32(rows * out)?;
         let push = words(&[rows as u32, out as u32, inp as u32]);
@@ -565,9 +572,14 @@ mod tests {
         let Some((g, ops)) = open() else { return };
         let (rows, out, inp) = (5, 37, 45);
         let x = values(rows * inp, 1);
-        let w = values(out * inp, 2);
+        // Round the weights to bf16 (keep the top 16 bits), so the CPU reference sees the same numbers.
+        let w: Vec<f32> = values(out * inp, 2)
+            .into_iter()
+            .map(|v| f32::from_bits(v.to_bits() & 0xffff_0000))
+            .collect();
+        let raw: Vec<u8> = w.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect();
         let xb = g.upload_f32(&x).unwrap();
-        let wb = g.upload_f32(&w).unwrap();
+        let wb = g.upload_bytes(&raw).unwrap();
         let yb = ops.gemm(&g, &xb, rows, &wb, out, inp).unwrap();
         let got = g.download_f32(&yb, rows * out).unwrap();
         let want = qwen3::linear(&x, rows, &w, out, inp);

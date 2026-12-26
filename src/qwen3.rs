@@ -72,6 +72,23 @@ impl Weights {
         Ok(Weights { shards, shard_of })
     }
 
+    /// Reads a bf16 tensor as its raw little-endian bytes, with its shape.
+    /// Nothing is converted, so the bytes can go straight to the device.
+    pub fn bf16_bytes(&self, name: &str) -> Result<(Vec<u8>, Vec<usize>)> {
+        let shard = *self
+            .shard_of
+            .get(name)
+            .ok_or_else(|| Error::Model(format!("weight '{name}' not in the index")))?;
+        let header = &self.shards[shard];
+        let info = header
+            .get(name)
+            .ok_or_else(|| Error::Model(format!("weight '{name}' missing from its shard")))?;
+        if info.dtype != Dtype::BF16 {
+            return Err(Error::Model(format!("weight '{name}' is {:?}, expected BF16", info.dtype)));
+        }
+        Ok((header.read_bytes(info)?, info.shape.clone()))
+    }
+
     /// Reads a bf16 tensor as f32, with its shape.
     pub fn f32(&self, name: &str) -> Result<(Vec<f32>, Vec<usize>)> {
         let shard = *self
