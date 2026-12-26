@@ -1,4 +1,24 @@
 //! tpt-microdrama: local-first orchestration engine for AI-driven vertical
 //! short dramas.
 //!
-//! Placeholder. The public API arrives in Phase 2 of `todo.md`.
+//! Pipeline: [`script`] → [`diffusion`] → [`colorist`] → [`typesetter`] →
+//! [`export`], with [`mixer`] for audio and [`buffers`] for memory accounting.
+//! [`pipeline::render`] runs the stages.
+//!
+//! The diffusion engine (Phase 3) is not built. Until it is, use
+//! [`diffusion::PlaceholderGenerator`] for pipeline runs.
+
+pub mod buffers;
+pub mod colorist;
+pub mod diffusion;
+pub mod error;
+pub mod export;
+pub mod frame;
+pub mod mixer;
+pub mod pipeline;
+pub mod script;
+pub mod typesetter;
+
+pub use error::{Error, Result};
+pub use pipeline::{render, RenderOptions, RenderReport};
+pub use script::Script;

@@ -32,6 +32,8 @@ allow = [
   "Unicode-3.0",
   "CDLA-Permissive-2.0",
   "Zlib",
+  # Dual "Apache-2.0 OR BSL-1.0" crates (e.g. ryu): we take the BSL-1.0 option.
+  "BSL-1.0",
 ]
 
 [[licenses.clarify]]

@@ -1,0 +1,32 @@
+# Sample episode for pipeline tests. Relative paths resolve from this file's folder.
+title: "Sample Episode 1"
+description: "Pipeline test episode. Frames are placeholders, not diffusion output."
+tags: ["short drama", "vertical", "test"]
+fps: 30
+font: "../../assets/fonts/NotoSans-Regular.ttf"
+
+characters:
+  - name: "Ada"
+    description: "A courier in a red raincoat"
+
+clips:
+  - id: "scene_01"
+    prompt: "A courier arrives at a rainy station at night"
+    duration_s: 2.0
+    voiceover: "voice.wav"
+    music: "music.wav"
+    dialogue:
+      - speaker: "Ada"
+        text: "The last train already left."
+        start_s: 0.2
+        end_s: 1.8
+
+  - id: "scene_02"
+    prompt: "The courier checks a phone and smiles"
+    duration_s: 2.0
+    music: "music.wav"
+    dialogue:
+      - speaker: "Ada"
+        text: "Then I will walk home."
+        start_s: 0.3
+        end_s: 1.9

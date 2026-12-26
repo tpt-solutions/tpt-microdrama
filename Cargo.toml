@@ -12,13 +12,12 @@ publish = false
 # TPT crates, used as path dependencies from the Open Source folder.
 tpt-kinetix-core = { path = "../tpt-kinetix/tpt-kinetix-core" }
 tpt-kinetix-av1 = { path = "../tpt-kinetix/tpt-kinetix-av1" }
-tpt-kinetix-demux = { path = "../tpt-kinetix/tpt-kinetix-demux" }
+# rav1e is pulled with default-features off upstream, which drops threading and
+# SIMD. Re-enable threading here; features unify across the graph.
+rav1e = { version = "0.8", default-features = false, features = ["threading", "asm"] }
 tpt-av-cadence-core = { path = "../tpt-cadence/tpt-av-cadence-core" }
 tpt-av-cadence-wav = { path = "../tpt-cadence/tpt-av-cadence-wav" }
-tpt-av-cadence-flac = { path = "../tpt-cadence/tpt-av-cadence-flac" }
-tpt-av-cadence-mp3 = { path = "../tpt-cadence/tpt-av-cadence-mp3" }
-tpt-av-cadence-opus = { path = "../tpt-cadence/tpt-av-cadence-opus" }
-tpt-av-cadence-vorbis = { path = "../tpt-cadence/tpt-av-cadence-vorbis" }
-tpt-av-cadence-ogg = { path = "../tpt-cadence/tpt-av-cadence-ogg" }
-tpt-colour-core = { path = "../tpt-colour/crates/tpt-colour-core" }
-tpt-media-format = { path = "../tpt-media/containers/tpt-container" }
+tpt-kinetix-mux = { path = "../tpt-kinetix/tpt-kinetix-mux" }
+tpt-text = { path = "../tpt-text/crates/tpt-text" }
+serde_yaml_ng = "0.10.0"
+serde = { version = "1.0.230", features = ["derive"] }
