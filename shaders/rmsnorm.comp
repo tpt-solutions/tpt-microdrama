@@ -1,0 +1,31 @@
+#version 450
+// One workgroup per row: y = x / sqrt(mean(x^2) + eps) * w.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer BufX { float x[]; };
+layout(std430, binding = 1) readonly buffer BufW { float w[]; };
+layout(std430, binding = 2) writeonly buffer BufY { float y[]; };
+layout(push_constant) uniform P { uint dim; float eps; } p;
+
+shared float partial[128];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    float s = 0.0;
+    for (uint i = t; i < p.dim; i += 128u) {
+        float v = x[row * p.dim + i];
+        s += v * v;
+    }
+    partial[t] = s;
+    barrier();
+    for (uint st = 64u; st > 0u; st >>= 1u) {
+        if (t < st) {
+            partial[t] += partial[t + st];
+        }
+        barrier();
+    }
+    float inv = inversesqrt(partial[0] / float(p.dim) + p.eps);
+    for (uint i = t; i < p.dim; i += 128u) {
+        y[row * p.dim + i] = x[row * p.dim + i] * inv * w[i];
+    }
+}

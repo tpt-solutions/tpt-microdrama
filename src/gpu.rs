@@ -1,0 +1,639 @@
+//! Vulkan compute runtime, through `ash` (MIT OR Apache-2.0).
+//!
+//! Shaders are GLSL in `shaders/`, compiled ahead of time to SPIR-V with
+//! `glslc` and committed as `.spv`, so building this crate does not need the
+//! Vulkan SDK. Dispatch is synchronous: each call submits, waits, and returns.
+//! That is simple and correct; batching comes later if profiling asks for it.
+//!
+//! All `unsafe` Vulkan calls live in this module.
+
+use std::ffi::{CStr, CString};
+use std::io::Cursor;
+
+use ash::{vk, Device, Entry, Instance};
+
+use crate::error::{Error, Result};
+
+/// The compiled kernels, embedded at build time.
+const GEMM: &[u8] = include_bytes!("../shaders/gemm.spv");
+const RMSNORM: &[u8] = include_bytes!("../shaders/rmsnorm.spv");
+const ROPE: &[u8] = include_bytes!("../shaders/rope.spv");
+const ATTENTION: &[u8] = include_bytes!("../shaders/attention.spv");
+const SILU_MUL: &[u8] = include_bytes!("../shaders/silu_mul.spv");
+const ADD: &[u8] = include_bytes!("../shaders/add.spv");
+
+fn vk_err(what: &str, e: vk::Result) -> Error {
+    Error::Model(format!("Vulkan: {what} failed: {e:?}"))
+}
+
+/// A device buffer.
+pub struct Buf {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    /// Size in bytes.
+    pub bytes: u64,
+}
+
+/// One compute pipeline: a shader with a fixed binding count and push-constant size.
+pub struct Kernel {
+    module: vk::ShaderModule,
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    set_layout: vk::DescriptorSetLayout,
+    bindings: u32,
+}
+
+/// An open Vulkan compute device.
+pub struct Gpu {
+    _entry: Entry,
+    instance: Instance,
+    device: Device,
+    queue: vk::Queue,
+    mem: vk::PhysicalDeviceMemoryProperties,
+    cmd_pool: vk::CommandPool,
+    desc_pool: vk::DescriptorPool,
+    /// Name of the chosen device, for logs.
+    pub device_name: String,
+}
+
+impl Gpu {
+    /// Opens the first discrete GPU with a compute queue. Fails if Vulkan
+    /// or such a GPU is missing.
+    pub fn open() -> Result<Gpu> {
+        unsafe {
+            let entry = Entry::load().map_err(|e| Error::Model(format!("Vulkan loader: {e}")))?;
+            let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 3, 0));
+            let instance = entry
+                .create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)
+                .map_err(|e| vk_err("create_instance", e))?;
+
+            let pds = instance
+                .enumerate_physical_devices()
+                .map_err(|e| vk_err("enumerate devices", e))?;
+            let mut chosen = None;
+            for pd in pds {
+                let props = instance.get_physical_device_properties(pd);
+                if props.device_type != vk::PhysicalDeviceType::DISCRETE_GPU {
+                    continue;
+                }
+                let qf = instance
+                    .get_physical_device_queue_family_properties(pd)
+                    .iter()
+                    .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE));
+                if let Some(qf) = qf {
+                    chosen = Some((pd, qf as u32, props));
+                    break;
+                }
+            }
+            let (pd, qf, props) = chosen.ok_or_else(|| {
+                instance.destroy_instance(None);
+                Error::Model("no discrete Vulkan GPU with a compute queue".into())
+            })?;
+            let device_name = CStr::from_ptr(props.device_name.as_ptr())
+                .to_string_lossy()
+                .into_owned();
+
+            let qci = [vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(qf)
+                .queue_priorities(&[1.0])];
+            let device = instance
+                .create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qci), None)
+                .map_err(|e| vk_err("create_device", e))?;
+            let queue = device.get_device_queue(qf, 0);
+            let mem = instance.get_physical_device_memory_properties(pd);
+            let cmd_pool = device
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default().queue_family_index(qf),
+                    None,
+                )
+                .map_err(|e| vk_err("create_command_pool", e))?;
+            let desc_pool = device
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(64)
+                        .pool_sizes(&[vk::DescriptorPoolSize::default()
+                            .ty(vk::DescriptorType::STORAGE_BUFFER)
+                            .descriptor_count(64 * 8)]),
+                    None,
+                )
+                .map_err(|e| vk_err("create_descriptor_pool", e))?;
+
+            Ok(Gpu {
+                _entry: entry,
+                instance,
+                device,
+                queue,
+                mem,
+                cmd_pool,
+                desc_pool,
+                device_name,
+            })
+        }
+    }
+
+    fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Result<u32> {
+        (0..self.mem.memory_type_count)
+            .find(|&i| {
+                bits & (1 << i) != 0 && self.mem.memory_types[i as usize].property_flags.contains(want)
+            })
+            .ok_or_else(|| Error::Model("no suitable Vulkan memory type".into()))
+    }
+
+    fn alloc(&self, bytes: u64, usage: vk::BufferUsageFlags, props: vk::MemoryPropertyFlags) -> Result<Buf> {
+        unsafe {
+            let buffer = self
+                .device
+                .create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(bytes.max(4))
+                        .usage(usage)
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                    None,
+                )
+                .map_err(|e| vk_err("create_buffer", e))?;
+            let req = self.device.get_buffer_memory_requirements(buffer);
+            let index = self.memory_type(req.memory_type_bits, props)?;
+            let memory = self
+                .device
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(index),
+                    None,
+                )
+                .map_err(|e| vk_err("allocate_memory", e))?;
+            self.device
+                .bind_buffer_memory(buffer, memory, 0)
+                .map_err(|e| vk_err("bind_buffer_memory", e))?;
+            Ok(Buf { buffer, memory, bytes })
+        }
+    }
+
+    /// Releases a buffer. Call once per buffer.
+    pub fn free(&self, buf: Buf) {
+        unsafe {
+            self.device.destroy_buffer(buf.buffer, None);
+            self.device.free_memory(buf.memory, None);
+        }
+    }
+
+    /// Copies one buffer to another on the GPU.
+    fn copy(&self, src: vk::Buffer, dst: vk::Buffer, bytes: u64) -> Result<()> {
+        self.one_time(|cmd| unsafe {
+            self.device
+                .cmd_copy_buffer(cmd, src, dst, &[vk::BufferCopy::default().size(bytes)]);
+        })
+    }
+
+    /// Uploads f32 values to a new device-local buffer through a staging buffer.
+    pub fn upload_f32(&self, values: &[f32]) -> Result<Buf> {
+        let bytes = (values.len() * 4) as u64;
+        let staging = self.alloc(
+            bytes,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        unsafe {
+            let p = self
+                .device
+                .map_memory(staging.memory, 0, bytes, vk::MemoryMapFlags::empty())
+                .map_err(|e| vk_err("map_memory", e))? as *mut f32;
+            std::ptr::copy_nonoverlapping(values.as_ptr(), p, values.len());
+            self.device.unmap_memory(staging.memory);
+        }
+        let dst = self.alloc(
+            bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?;
+        self.copy(staging.buffer, dst.buffer, bytes)?;
+        self.free(staging);
+        Ok(dst)
+    }
+
+    /// Reads `count` f32 values back from a buffer.
+    pub fn download_f32(&self, buf: &Buf, count: usize) -> Result<Vec<f32>> {
+        let bytes = (count * 4) as u64;
+        let staging = self.alloc(
+            bytes,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        self.copy(buf.buffer, staging.buffer, bytes)?;
+        let out = unsafe {
+            let p = self
+                .device
+                .map_memory(staging.memory, 0, bytes, vk::MemoryMapFlags::empty())
+                .map_err(|e| vk_err("map_memory", e))? as *const f32;
+            let v = std::slice::from_raw_parts(p, count).to_vec();
+            self.device.unmap_memory(staging.memory);
+            v
+        };
+        self.free(staging);
+        Ok(out)
+    }
+
+    /// Records and runs one command buffer to completion.
+    fn one_time(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<()> {
+        unsafe {
+            let cmd = self
+                .device
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(self.cmd_pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+                .map_err(|e| vk_err("allocate_command_buffers", e))?[0];
+            self.device
+                .begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|e| vk_err("begin_command_buffer", e))?;
+            record(cmd);
+            self.device
+                .end_command_buffer(cmd)
+                .map_err(|e| vk_err("end_command_buffer", e))?;
+            self.device
+                .queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&[cmd])], vk::Fence::null())
+                .map_err(|e| vk_err("queue_submit", e))?;
+            self.device
+                .queue_wait_idle(self.queue)
+                .map_err(|e| vk_err("queue_wait_idle", e))?;
+            self.device.free_command_buffers(self.cmd_pool, &[cmd]);
+        }
+        Ok(())
+    }
+
+    /// Builds a compute pipeline from SPIR-V bytes with `bindings` storage
+    /// buffers and `push_bytes` of push constants.
+    pub fn kernel(&self, spv: &[u8], bindings: u32, push_bytes: u32) -> Result<Kernel> {
+        unsafe {
+            let words = ash::util::read_spv(&mut Cursor::new(spv))
+                .map_err(|e| Error::Model(format!("bad SPIR-V: {e}")))?;
+            let module = self
+                .device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
+                .map_err(|e| vk_err("create_shader_module", e))?;
+            let layout_bindings: Vec<_> = (0..bindings)
+                .map(|i| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(i)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                })
+                .collect();
+            let set_layout = self
+                .device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&layout_bindings),
+                    None,
+                )
+                .map_err(|e| vk_err("create_descriptor_set_layout", e))?;
+            let range = vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .offset(0)
+                .size(push_bytes.max(4));
+            let layout = self
+                .device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .set_layouts(std::slice::from_ref(&set_layout))
+                        .push_constant_ranges(std::slice::from_ref(&range)),
+                    None,
+                )
+                .map_err(|e| vk_err("create_pipeline_layout", e))?;
+            let name = CString::new("main").expect("no nul");
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(&name);
+            let pipeline = self
+                .device
+                .create_compute_pipelines(
+                    vk::PipelineCache::null(),
+                    &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)],
+                    None,
+                )
+                .map_err(|(_, e)| vk_err("create_compute_pipelines", e))?[0];
+            Ok(Kernel {
+                module,
+                pipeline,
+                layout,
+                set_layout,
+                bindings,
+            })
+        }
+    }
+
+    /// Runs `kernel` over `groups` workgroups with the given storage buffers
+    /// (in binding order) and push constants, and waits for it to finish.
+    pub fn dispatch(&self, kernel: &Kernel, bufs: &[&Buf], push: &[u8], groups: [u32; 3]) -> Result<()> {
+        assert_eq!(bufs.len() as u32, kernel.bindings, "buffer count does not match the kernel");
+        unsafe {
+            let set = self
+                .device
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(self.desc_pool)
+                        .set_layouts(std::slice::from_ref(&kernel.set_layout)),
+                )
+                .map_err(|e| vk_err("allocate_descriptor_sets", e))?[0];
+            let infos: Vec<_> = bufs
+                .iter()
+                .map(|b| vk::DescriptorBufferInfo::default().buffer(b.buffer).offset(0).range(vk::WHOLE_SIZE))
+                .collect();
+            let writes: Vec<_> = infos
+                .iter()
+                .enumerate()
+                .map(|(i, info)| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(i as u32)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(std::slice::from_ref(info))
+                })
+                .collect();
+            self.device.update_descriptor_sets(&writes, &[]);
+
+            let run = self.one_time(|cmd| {
+                self.device
+                    .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, kernel.pipeline);
+                self.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    kernel.layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                if !push.is_empty() {
+                    self.device
+                        .cmd_push_constants(cmd, kernel.layout, vk::ShaderStageFlags::COMPUTE, 0, push);
+                }
+                self.device.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
+            });
+            // Every dispatch waits, so resetting the pool here frees its sets
+            // and it never fills up. Done even if the run failed.
+            let reset = self
+                .device
+                .reset_descriptor_pool(self.desc_pool, vk::DescriptorPoolResetFlags::empty())
+                .map_err(|e| vk_err("reset_descriptor_pool", e));
+            run?;
+            reset
+        }
+    }
+}
+
+impl Kernel {
+    /// Frees the pipeline and its layouts. Call once per kernel.
+    pub fn destroy(self, gpu: &Gpu) {
+        unsafe {
+            gpu.device.destroy_pipeline(self.pipeline, None);
+            gpu.device.destroy_pipeline_layout(self.layout, None);
+            gpu.device.destroy_descriptor_set_layout(self.set_layout, None);
+            gpu.device.destroy_shader_module(self.module, None);
+        }
+    }
+}
+
+/// The compute kernels the Qwen3 forward pass needs.
+pub struct Ops {
+    gemm: Kernel,
+    rmsnorm: Kernel,
+    rope: Kernel,
+    attention: Kernel,
+    silu_mul: Kernel,
+    add: Kernel,
+}
+
+fn words(xs: &[u32]) -> Vec<u8> {
+    xs.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn groups_for(n: usize, local: u32) -> u32 {
+    (n as u32).div_ceil(local)
+}
+
+impl Ops {
+    /// Builds every kernel. Release them with [`Ops::destroy`].
+    pub fn new(gpu: &Gpu) -> Result<Ops> {
+        Ok(Ops {
+            gemm: gpu.kernel(GEMM, 3, 12)?,
+            rmsnorm: gpu.kernel(RMSNORM, 3, 8)?,
+            rope: gpu.kernel(ROPE, 1, 16)?,
+            attention: gpu.kernel(ATTENTION, 4, 20)?,
+            silu_mul: gpu.kernel(SILU_MUL, 2, 4)?,
+            add: gpu.kernel(ADD, 2, 4)?,
+        })
+    }
+
+    /// Frees every kernel.
+    pub fn destroy(self, gpu: &Gpu) {
+        self.gemm.destroy(gpu);
+        self.rmsnorm.destroy(gpu);
+        self.rope.destroy(gpu);
+        self.attention.destroy(gpu);
+        self.silu_mul.destroy(gpu);
+        self.add.destroy(gpu);
+    }
+
+    /// `C[rows, out] = A[rows, in] * W[out, in]^T`.
+    pub fn gemm(&self, gpu: &Gpu, a: &Buf, rows: usize, w: &Buf, out: usize, inp: usize) -> Result<Buf> {
+        let c = gpu.alloc_f32(rows * out)?;
+        let push = words(&[rows as u32, out as u32, inp as u32]);
+        gpu.dispatch(
+            &self.gemm,
+            &[a, w, &c],
+            &push,
+            [groups_for(out, 16), groups_for(rows, 16), 1],
+        )?;
+        Ok(c)
+    }
+
+    /// RMSNorm over `rows` rows of width `dim`, into a new buffer.
+    pub fn rmsnorm(&self, gpu: &Gpu, x: &Buf, rows: usize, dim: usize, weight: &Buf, eps: f32) -> Result<Buf> {
+        let y = gpu.alloc_f32(rows * dim)?;
+        let mut push = (dim as u32).to_le_bytes().to_vec();
+        push.extend_from_slice(&eps.to_le_bytes());
+        gpu.dispatch(&self.rmsnorm, &[x, weight, &y], &push, [rows as u32, 1, 1])?;
+        Ok(y)
+    }
+
+    /// Rotary embedding, in place on `v` (`[seq, heads, hd]`).
+    pub fn rope(&self, gpu: &Gpu, v: &Buf, seq: usize, heads: usize, hd: usize, theta: f32) -> Result<()> {
+        let mut push = words(&[seq as u32, heads as u32, hd as u32]);
+        push.extend_from_slice(&theta.to_le_bytes());
+        let total = seq * heads * (hd / 2);
+        gpu.dispatch(&self.rope, &[v], &push, [groups_for(total, 64), 1, 1])
+    }
+
+    /// Causal grouped-query attention. `dims` is `(seq, nh, nkv, hd)`. Returns `[seq, nh, hd]`.
+    pub fn attention(&self, gpu: &Gpu, q: &Buf, k: &Buf, v: &Buf, dims: (usize, usize, usize, usize)) -> Result<Buf> {
+        let (seq, nh, nkv, hd) = dims;
+        let out = gpu.alloc_f32(seq * nh * hd)?;
+        let mut push = words(&[seq as u32, nh as u32, nkv as u32, hd as u32]);
+        push.extend_from_slice(&(1.0 / (hd as f32).sqrt()).to_le_bytes());
+        gpu.dispatch(&self.attention, &[q, k, v, &out], &push, [groups_for(seq * nh, 64), 1, 1])?;
+        Ok(out)
+    }
+
+    /// `g = silu(g) * u`, in place on `g`.
+    pub fn silu_mul(&self, gpu: &Gpu, g: &Buf, u: &Buf, n: usize) -> Result<()> {
+        gpu.dispatch(&self.silu_mul, &[g, u], &words(&[n as u32]), [groups_for(n, 256), 1, 1])
+    }
+
+    /// `x += y`, in place on `x`.
+    pub fn add_assign(&self, gpu: &Gpu, x: &Buf, y: &Buf, n: usize) -> Result<()> {
+        gpu.dispatch(&self.add, &[x, y], &words(&[n as u32]), [groups_for(n, 256), 1, 1])
+    }
+}
+
+impl Gpu {
+    /// A zeroed device buffer of `n` f32 values.
+    pub fn alloc_f32(&self, n: usize) -> Result<Buf> {
+        self.alloc(
+            (n * 4) as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.device.destroy_descriptor_pool(self.desc_pool, None);
+            self.device.destroy_command_pool(self.cmd_pool, None);
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qwen3;
+
+    /// Deterministic pseudo-random values in [-1, 1).
+    fn values(n: usize, seed: u32) -> Vec<f32> {
+        let mut s = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((s >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    /// Largest absolute difference, and the largest magnitude in `want`.
+    fn max_diff(got: &[f32], want: &[f32]) -> (f32, f32) {
+        assert_eq!(got.len(), want.len());
+        let d = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let m = want.iter().fold(0f32, |a, b| a.max(b.abs()));
+        (d, m)
+    }
+
+    fn open() -> Option<(Gpu, Ops)> {
+        match Gpu::open() {
+            Ok(g) => {
+                let ops = Ops::new(&g).expect("kernels build");
+                eprintln!("gpu: {}", g.device_name);
+                Some((g, ops))
+            }
+            Err(e) => {
+                eprintln!("skipping GPU test: {e}");
+                None
+            }
+        }
+    }
+
+    fn assert_close(what: &str, got: &[f32], want: &[f32]) {
+        let (d, m) = max_diff(got, want);
+        assert!(d <= 1e-3 * m.max(1.0), "{what}: max diff {d} against magnitude {m}");
+    }
+
+    #[test]
+    fn gemm_matches_cpu_linear() {
+        let Some((g, ops)) = open() else { return };
+        let (rows, out, inp) = (5, 37, 45);
+        let x = values(rows * inp, 1);
+        let w = values(out * inp, 2);
+        let xb = g.upload_f32(&x).unwrap();
+        let wb = g.upload_f32(&w).unwrap();
+        let yb = ops.gemm(&g, &xb, rows, &wb, out, inp).unwrap();
+        let got = g.download_f32(&yb, rows * out).unwrap();
+        let want = qwen3::linear(&x, rows, &w, out, inp);
+        assert_close("gemm", &got, &want);
+    }
+
+    #[test]
+    fn rmsnorm_matches_cpu() {
+        let Some((g, ops)) = open() else { return };
+        let (rows, dim) = (6, 64);
+        let x = values(rows * dim, 3);
+        let w = values(dim, 4);
+        let xb = g.upload_f32(&x).unwrap();
+        let wb = g.upload_f32(&w).unwrap();
+        let yb = ops.rmsnorm(&g, &xb, rows, dim, &wb, 1e-6).unwrap();
+        let got = g.download_f32(&yb, rows * dim).unwrap();
+        let mut want = x.clone();
+        qwen3::rms_norm(&mut want, dim, &w, 1e-6);
+        assert_close("rmsnorm", &got, &want);
+    }
+
+    #[test]
+    fn rope_matches_cpu() {
+        let Some((g, ops)) = open() else { return };
+        let (seq, heads, hd) = (7, 3, 8);
+        let v = values(seq * heads * hd, 5);
+        let vb = g.upload_f32(&v).unwrap();
+        ops.rope(&g, &vb, seq, heads, hd, 10_000.0).unwrap();
+        let got = g.download_f32(&vb, v.len()).unwrap();
+        let mut want = v.clone();
+        qwen3::rope(&mut want, seq, heads, hd, 10_000.0);
+        assert_close("rope", &got, &want);
+    }
+
+    #[test]
+    fn attention_matches_cpu() {
+        let Some((g, ops)) = open() else { return };
+        let (seq, nh, nkv, hd) = (9, 4, 2, 16);
+        let q = values(seq * nh * hd, 6);
+        let k = values(seq * nkv * hd, 7);
+        let v = values(seq * nkv * hd, 8);
+        let qb = g.upload_f32(&q).unwrap();
+        let kb = g.upload_f32(&k).unwrap();
+        let vb = g.upload_f32(&v).unwrap();
+        let ob = ops.attention(&g, &qb, &kb, &vb, (seq, nh, nkv, hd)).unwrap();
+        let got = g.download_f32(&ob, seq * nh * hd).unwrap();
+        let want = qwen3::causal_attention(&q, &k, &v, seq, nh, nkv, hd);
+        assert_close("attention", &got, &want);
+    }
+
+    #[test]
+    fn silu_mul_and_add_match_cpu() {
+        let Some((g, ops)) = open() else { return };
+        let n = 1000;
+        let a = values(n, 9);
+        let b = values(n, 10);
+        let ab = g.upload_f32(&a).unwrap();
+        let bb = g.upload_f32(&b).unwrap();
+        ops.silu_mul(&g, &ab, &bb, n).unwrap();
+        let got = g.download_f32(&ab, n).unwrap();
+        let want: Vec<f32> = a.iter().zip(&b).map(|(x, u)| qwen3::silu(*x) * u).collect();
+        assert_close("silu_mul", &got, &want);
+
+        ops.add_assign(&g, &ab, &bb, n).unwrap();
+        let got = g.download_f32(&ab, n).unwrap();
+        let want: Vec<f32> = want.iter().zip(&b).map(|(x, y)| x + y).collect();
+        assert_close("add", &got, &want);
+    }
+}

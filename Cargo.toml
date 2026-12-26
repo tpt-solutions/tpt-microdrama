@@ -26,3 +26,5 @@ tpt-text = { path = "../tpt-text/crates/tpt-text" }
 serde_yaml_ng = "0.10.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1"
+# Vulkan compute (MIT OR Apache-2.0). Shaders are compiled ahead of time to SPIR-V.
+ash = "0.38"

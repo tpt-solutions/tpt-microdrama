@@ -95,7 +95,7 @@ impl Weights {
 }
 
 /// `y = W x` for a row-major weight `[out, in]`, applied to `rows` rows of `x` (`[rows, in]`).
-fn linear(x: &[f32], rows: usize, w: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
+pub(crate) fn linear(x: &[f32], rows: usize, w: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
     let mut y = vec![0f32; rows * out_dim];
     for r in 0..rows {
         let xr = &x[r * in_dim..(r + 1) * in_dim];
@@ -112,7 +112,7 @@ fn linear(x: &[f32], rows: usize, w: &[f32], out_dim: usize, in_dim: usize) -> V
 }
 
 /// RMSNorm over each row of width `dim`, scaled by `weight`.
-fn rms_norm(x: &mut [f32], dim: usize, weight: &[f32], eps: f32) {
+pub(crate) fn rms_norm(x: &mut [f32], dim: usize, weight: &[f32], eps: f32) {
     for row in x.chunks_exact_mut(dim) {
         let ms: f32 = row.iter().map(|v| v * v).sum::<f32>() / dim as f32;
         let inv = 1.0 / (ms + eps).sqrt();
@@ -122,7 +122,7 @@ fn rms_norm(x: &mut [f32], dim: usize, weight: &[f32], eps: f32) {
     }
 }
 
-fn silu(v: f32) -> f32 {
+pub(crate) fn silu(v: f32) -> f32 {
     v / (1.0 + (-v).exp())
 }
 
@@ -197,7 +197,43 @@ fn block(weights: &Weights, c: &Config, l: usize, x: &[f32], seq: usize) -> Resu
     rope(&mut q, seq, nh, hd, c.rope_theta);
     rope(&mut k, seq, nkv, hd, c.rope_theta);
 
-    // Causal grouped-query attention.
+    let attn = causal_attention(&q, &k, &v, seq, nh, nkv, hd);
+
+    let (wo, _) = get("self_attn.o_proj.weight")?;
+    let proj = linear(&attn, seq, &wo, h, nh * hd);
+    let mut x: Vec<f32> = x.iter().zip(&proj).map(|(a, b)| a + b).collect();
+    drop(wo);
+
+    // Feed-forward with SiLU gating.
+    let (ln2, _) = get("post_attention_layernorm.weight")?;
+    let mut hn2 = x.clone();
+    rms_norm(&mut hn2, h, &ln2, c.rms_norm_eps);
+    let inter = c.intermediate_size;
+    let (wg, _) = get("mlp.gate_proj.weight")?;
+    let (wu, _) = get("mlp.up_proj.weight")?;
+    let gate = linear(&hn2, seq, &wg, inter, h);
+    let up = linear(&hn2, seq, &wu, inter, h);
+    drop((wg, wu));
+    let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
+    let (wd, _) = get("mlp.down_proj.weight")?;
+    let down = linear(&act, seq, &wd, h, inter);
+    for (xv, d) in x.iter_mut().zip(&down) {
+        *xv += d;
+    }
+    Ok(x)
+}
+
+/// Causal grouped-query attention. `q` is `[seq, nh, hd]`, `k` and `v` are
+/// `[seq, nkv, hd]`; the result is `[seq, nh, hd]`.
+pub(crate) fn causal_attention(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    seq: usize,
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+) -> Vec<f32> {
     let group = nh / nkv;
     let scale = 1.0 / (hd as f32).sqrt();
     let mut attn = vec![0f32; seq * nh * hd];
@@ -229,32 +265,11 @@ fn block(weights: &Weights, c: &Config, l: usize, x: &[f32], seq: usize) -> Resu
         }
     }
 
-    let (wo, _) = get("self_attn.o_proj.weight")?;
-    let proj = linear(&attn, seq, &wo, h, nh * hd);
-    let mut x: Vec<f32> = x.iter().zip(&proj).map(|(a, b)| a + b).collect();
-    drop(wo);
-
-    // Feed-forward with SiLU gating.
-    let (ln2, _) = get("post_attention_layernorm.weight")?;
-    let mut hn2 = x.clone();
-    rms_norm(&mut hn2, h, &ln2, c.rms_norm_eps);
-    let inter = c.intermediate_size;
-    let (wg, _) = get("mlp.gate_proj.weight")?;
-    let (wu, _) = get("mlp.up_proj.weight")?;
-    let gate = linear(&hn2, seq, &wg, inter, h);
-    let up = linear(&hn2, seq, &wu, inter, h);
-    drop((wg, wu));
-    let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
-    let (wd, _) = get("mlp.down_proj.weight")?;
-    let down = linear(&act, seq, &wd, h, inter);
-    for (xv, d) in x.iter_mut().zip(&down) {
-        *xv += d;
-    }
-    Ok(x)
+    attn
 }
 
 /// Rotary embedding in the "rotate half" layout, positions `0..seq`.
-fn rope(v: &mut [f32], seq: usize, heads: usize, hd: usize, theta: f32) {
+pub(crate) fn rope(v: &mut [f32], seq: usize, heads: usize, hd: usize, theta: f32) {
     let half = hd / 2;
     let inv_freq: Vec<f32> = (0..half)
         .map(|i| 1.0 / theta.powf((2 * i) as f32 / hd as f32))
@@ -285,6 +300,40 @@ pub fn stack_layers(per_layer: &[Vec<f32>], seq: usize, hidden: usize) -> Vec<f3
         }
     }
     out
+}
+
+/// Test-only fixture shared with the GPU tests.
+#[cfg(test)]
+/// The real tokens of the courier reference, and its prompt embeddings
+/// flattened to `[real tokens, 3 * hidden]` (the reference pads to 512).
+pub(crate) fn courier_reference(path: &std::path::Path) -> Option<(Vec<u32>, Vec<f32>)> {
+    let refh = Header::read(path).ok()?;
+    let read_i64 = |name: &str| -> Vec<i64> {
+        let t = refh.get(name).unwrap();
+        refh.read_bytes(t)
+            .unwrap()
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    };
+    let ids = read_i64("input_ids");
+    let mask = read_i64("attention_mask");
+    let tokens: Vec<u32> = ids
+        .iter()
+        .zip(&mask)
+        .filter(|(_, &m)| m == 1)
+        .map(|(&i, _)| i as u32)
+        .collect();
+    let width = 3 * 2560;
+    let t = refh.get("prompt_embeds").unwrap();
+    let all: Vec<f32> = refh
+        .read_bytes(t)
+        .unwrap()
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let embeds = all[..tokens.len() * width].to_vec();
+    Some((tokens, embeds))
 }
 
 #[cfg(test)]
@@ -330,31 +379,8 @@ mod tests {
         let cfg = Config::read(&enc).unwrap();
         let weights = Weights::open(&enc).unwrap();
 
-        // Real tokens from the reference, and its embeddings (1, 512, 3 * 2560).
-        let refh = Header::read(&reference).unwrap();
-        let read_i64 = |name: &str| -> Vec<i64> {
-            let t = refh.get(name).unwrap();
-            refh.read_bytes(t)
-                .unwrap()
-                .chunks_exact(8)
-                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
-                .collect()
-        };
-        let ids = read_i64("input_ids");
-        let mask = read_i64("attention_mask");
-        let tokens: Vec<u32> = ids
-            .iter()
-            .zip(&mask)
-            .filter(|(_, &m)| m == 1)
-            .map(|(&i, _)| i as u32)
-            .collect();
+        let (tokens, reference_embeds) = courier_reference(&reference).unwrap();
         let seq = tokens.len();
-        let embeds_info = refh.get("prompt_embeds").unwrap();
-        let bytes = refh.read_bytes(embeds_info).unwrap();
-        let reference_embeds: Vec<f32> = bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
         let width = 3 * cfg.hidden_size;
 
         let layers = [9usize, 18, 27];

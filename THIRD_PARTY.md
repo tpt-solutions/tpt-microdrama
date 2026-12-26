@@ -2,7 +2,7 @@
 
 Generated from the dependency graph with `cargo deny --all-features list`. Regenerate after dependency changes.
 
-Total: 232 crate entries.
+Total: 237 crate entries.
 
 Every dependency is MIT, Apache-2.0 (only as one option of a dual license), BSD, ISC, Zlib, NCSA, Unicode-3.0, CDLA-Permissive-2.0, or BSL-1.0. `deny.toml` enforces this. Dual-licensed crates are used under their permissive option.
 
@@ -14,7 +14,7 @@ Model weights are not listed here. They are not bundled, and the model is not ye
 
 Bundled assets: `assets/fonts/NotoSans-Regular.ttf` is under the SIL Open Font License 1.1 (see `assets/fonts/OFL.txt`).
 
-## Apache-2.0 (99)
+## Apache-2.0 (101)
 
 - aes 0.9.4
 - aligned 0.4.3
@@ -22,6 +22,7 @@ Bundled assets: `assets/fonts/NotoSans-Regular.ttf` is under the SIL Open Font L
 - arbitrary 1.5.0
 - arrayvec 0.7.9
 - as-slice 0.2.1
+- ash 0.38.0+1.3.281
 - autocfg 1.5.2
 - bitflags 2.13.2
 - bitstream-io 4.10.0
@@ -113,6 +114,7 @@ Bundled assets: `assets/fonts/NotoSans-Regular.ttf` is under the SIL Open Font L
 - wasm-bindgen-macro 0.2.131
 - wasm-bindgen-macro-support 0.2.131
 - wasm-bindgen-shared 0.2.131
+- windows-link 0.2.1
 - wit-bindgen 0.57.1
 - zerocopy 0.8.66
 
@@ -132,12 +134,16 @@ Bundled assets: `assets/fonts/NotoSans-Regular.ttf` is under the SIL Open Font L
 
 - ryu 1.0.23
 
+## ISC (1)
+
+- libloading 0.8.9
+
 ## LGPL-2.1-or-later (2)
 
 - r-efi 5.3.0
 - r-efi 7.2.0
 
-## MIT (119)
+## MIT (121)
 
 - aes 0.9.4
 - aligned 0.4.3
@@ -147,6 +153,7 @@ Bundled assets: `assets/fonts/NotoSans-Regular.ttf` is under the SIL Open Font L
 - arg_enum_proc_macro 0.3.4
 - arrayvec 0.7.9
 - as-slice 0.2.1
+- ash 0.38.0+1.3.281
 - autocfg 1.5.2
 - av-scenechange 0.14.1
 - bitflags 2.13.2
@@ -254,6 +261,7 @@ Bundled assets: `assets/fonts/NotoSans-Regular.ttf` is under the SIL Open Font L
 - wasm-bindgen-macro 0.2.131
 - wasm-bindgen-macro-support 0.2.131
 - wasm-bindgen-shared 0.2.131
+- windows-link 0.2.1
 - wit-bindgen 0.57.1
 - y4m 0.8.0
 - zerocopy 0.8.66

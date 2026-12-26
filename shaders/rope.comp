@@ -1,0 +1,27 @@
+#version 450
+// Rotary embedding in place, "rotate half" layout. One invocation per (pos, head, pair).
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer BufV { float v[]; };
+layout(push_constant) uniform P { uint seq; uint heads; uint hd; float theta; } p;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint half_dim = p.hd / 2u;
+    uint total = p.seq * p.heads * half_dim;
+    if (gid >= total) {
+        return;
+    }
+    uint i = gid % half_dim;
+    uint rest = gid / half_dim;
+    uint head = rest % p.heads;
+    uint pos = rest / p.heads;
+    float inv_freq = pow(p.theta, -float(2u * i) / float(p.hd));
+    float angle = float(pos) * inv_freq;
+    float c = cos(angle);
+    float s = sin(angle);
+    uint base = (pos * p.heads + head) * p.hd;
+    float x1 = v[base + i];
+    float x2 = v[base + half_dim + i];
+    v[base + i] = x1 * c - x2 * s;
+    v[base + half_dim + i] = x2 * c + x1 * s;
+}
