@@ -13,6 +13,11 @@ Source of truth: [spec.txt](spec.txt). Tick items as they finish.
 - [x] `tpt-text` gets built before the typesetter.
 - [x] tpt-* crates are local at `d:\Programming\1PRODUCTION\Open Source\` and are used as path dependencies. Five have code and are `MIT OR Apache-2.0`. `tpt-text` has no code yet.
 - [x] Git: local repo only. No GitHub push.
+- [x] Replace symphonia with tpt-cadence (audio) and tpt-kinetix-demux (containers).
+- [x] Encoder speed: tuned rav1e through tpt-kinetix-av1 (pure Rust, no new deps). SVT-AV1 is not used.
+- [x] AAC: excluded entirely (licensing). No decode, no encode.
+- [x] GPU AV1 encode: not available. RTX 3050 has NVDEC AV1 decode only, no NVENC AV1 encode. Encoding is CPU-only.
+- [ ] Output resolution: 1080p. Confirm orientation: 1080x1920 (9:16 vertical, matching the spec's "vertical short dramas") or 1920x1080 (landscape).
 
 ## Phase 0: Housekeeping
 
@@ -55,11 +60,16 @@ Source of truth: [spec.txt](spec.txt). Tick items as they finish.
 - [ ] `post_prod/colorist.rs`: LUT application via tpt-colour, on GPU
 - [ ] `post_prod/typesetter.rs`: karaoke subtitles via tpt-text
 - [ ] `post_prod/mixer.rs`: voiceover, SFX, and music layering with auto-ducking via tpt-cadence
-- [ ] Replace symphonia (MPL-2.0) with an MIT/BSD/Apache-dual decoder, or get an approved exception
+- [ ] Replace symphonia with tpt-cadence decoders (WAV, AIFF, FLAC, MP3, Opus, Vorbis). AAC is excluded: no AAC decode or encode, because of licensing.
+- [ ] Replace symphonia's container work with tpt-kinetix-demux (MP4, MKV, MPEG-TS, OGG)
+- [ ] Remove symphonia from the dependency tree and confirm with `cargo tree`
 
 ## Phase 5: Export
 
-- [ ] AV1 encode via `rav1e` (BSD-2-Clause)
+- [ ] AV1 encode through tpt-kinetix-av1 (wraps rav1e, BSD-2-Clause), with tile, thread, and speed tuning
+- [ ] Benchmark at 1080p (1080x1920 if vertical) on the target CPU, not just 320x240 (existing snapshot is 320x240 only)
+- [ ] Upscale SD 1.5 output (native 512-class frames) to 1080p with a GPU upscaler in tpt-kinetix
+- [ ] Sweep speed presets, tile counts, and thread counts on the target CPU; record the fastest setting that stays within acceptable quality
 - [ ] MP4 muxing via tpt-media (`mp4` crate, MIT)
 - [ ] Inject title, description, and tags metadata
 - [ ] Measure export speed and record the result (see Risks)
@@ -87,6 +97,7 @@ Source of truth: [spec.txt](spec.txt). Tick items as they finish.
 
 - **Diffusion in the first slice** is the largest risk. It may take much longer than the rest combined. Fallback: ship the slice with pre-generated clips and move diffusion to its own milestone.
 - **rav1e speed.** AV1 software encoding is usually well below real time. The spec's "real-time export" target may not be reachable. Measure in Phase 5 and update the target.
-- **symphonia is MPL-2.0**, which breaks the permissive-only rule. Phase 4 needs a replacement or a documented exception.
+- **AAC is excluded** by decision (licensing). Voiceover and SFX inputs must be WAV, FLAC, MP3, Opus, or Vorbis. Reject AAC input with a clear error.
+- **RTX 3050 has no hardware AV1 encode.** NVENC AV1 encoding needs an RTX 40-series (Ada) or newer. The spec's "hardware-assisted" export path is not available on the target card.
 - **SD 1.5 weights are CreativeML OpenRAIL-M**, which has use restrictions. The runtime-download approach keeps them out of the repo, but users must accept the terms.
 - **8 GB VRAM budget.** The 6.5 GB peak is a target, not yet measured.
