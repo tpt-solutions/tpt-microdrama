@@ -17,6 +17,10 @@ tpt-kinetix-av1 = { path = "../tpt-kinetix/tpt-kinetix-av1" }
 rav1e = { version = "0.8", default-features = false, features = ["threading", "asm"] }
 tpt-av-cadence-core = { path = "../tpt-cadence/tpt-av-cadence-core" }
 tpt-av-cadence-wav = { path = "../tpt-cadence/tpt-av-cadence-wav" }
+tpt-av-cadence-flac = { path = "../tpt-cadence/tpt-av-cadence-flac" }
+tpt-av-cadence-mp3 = { path = "../tpt-cadence/tpt-av-cadence-mp3" }
+tpt-av-cadence-opus = { path = "../tpt-cadence/tpt-av-cadence-opus" }
+tpt-av-cadence-vorbis = { path = "../tpt-cadence/tpt-av-cadence-vorbis" }
 tpt-kinetix-mux = { path = "../tpt-kinetix/tpt-kinetix-mux" }
 tpt-text = { path = "../tpt-text/crates/tpt-text" }
 serde_yaml_ng = "0.10.0"

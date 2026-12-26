@@ -821,6 +821,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "tpt-av-cadence-flac"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "tpt-av-cadence-core",
+]
+
+[[package]]
+name = "tpt-av-cadence-mp3"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "tpt-av-cadence-core",
+]
+
+[[package]]
+name = "tpt-av-cadence-ogg"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "tpt-av-cadence-core",
+]
+
+[[package]]
+name = "tpt-av-cadence-opus"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "tpt-av-cadence-core",
+ "tpt-av-cadence-ogg",
+]
+
+[[package]]
+name = "tpt-av-cadence-vorbis"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "tpt-av-cadence-core",
+ "tpt-av-cadence-ogg",
+]
+
+[[package]]
 name = "tpt-av-cadence-wav"
 version = "0.1.0"
 dependencies = [
@@ -866,6 +908,10 @@ dependencies = [
  "serde",
  "serde_yaml_ng",
  "tpt-av-cadence-core",
+ "tpt-av-cadence-flac",
+ "tpt-av-cadence-mp3",
+ "tpt-av-cadence-opus",
+ "tpt-av-cadence-vorbis",
  "tpt-av-cadence-wav",
  "tpt-kinetix-av1",
  "tpt-kinetix-core",

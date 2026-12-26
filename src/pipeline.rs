@@ -24,7 +24,7 @@ use crate::diffusion::{ClipGenerator, ClipRequest};
 use crate::error::{Error, Result};
 use crate::export::{mux_mp4, EncodeTuning, Metadata, VideoEncoder};
 use crate::frame::Frame;
-use crate::mixer::{load_wav, mix_clip, write_wav, Audio, MIX_SAMPLE_RATE};
+use crate::mixer::{load_audio, mix_clip, write_wav, Audio, MIX_SAMPLE_RATE};
 use crate::script::{Script, FRAME_HEIGHT, FRAME_WIDTH};
 use crate::typesetter::{active_word, karaoke_timings, SubtitleRenderer, WordTiming};
 
@@ -165,16 +165,25 @@ pub fn render(
         total_frames += u64::from(frames);
 
         let voice = match &clip.voiceover {
-            Some(p) => Some(load_audio(base_dir, p)?),
+            Some(p) => Some(load_clip_audio(base_dir, p)?),
             None => None,
         };
         let music = match &clip.music {
-            Some(p) => Some(load_audio(base_dir, p)?),
+            Some(p) => Some(load_clip_audio(base_dir, p)?),
+            None => None,
+        };
+        let sfx = match &clip.sfx {
+            Some(p) => Some(load_clip_audio(base_dir, p)?),
             None => None,
         };
         let audio_frames =
             (u64::from(frames) * u64::from(MIX_SAMPLE_RATE) / u64::from(fps)) as usize;
-        mix.extend(mix_clip(voice.as_ref(), music.as_ref(), audio_frames));
+        mix.extend(mix_clip(
+            voice.as_ref(),
+            music.as_ref(),
+            sfx.as_ref(),
+            audio_frames,
+        ));
     }
     let frame_loop_secs = loop_start.elapsed().as_secs_f64();
 
@@ -206,8 +215,8 @@ pub fn render(
     })
 }
 
-fn load_audio(base_dir: &Path, rel: &Path) -> Result<Audio> {
-    load_wav(&resolve(base_dir, rel))
+fn load_clip_audio(base_dir: &Path, rel: &Path) -> Result<Audio> {
+    load_audio(&resolve(base_dir, rel))
 }
 
 fn resolve(base_dir: &Path, p: &Path) -> PathBuf {

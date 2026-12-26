@@ -116,6 +116,7 @@ fn cmd_bench(args: &[String]) -> Result<()> {
         dialogue: Vec::new(),
         voiceover: None,
         music: None,
+        sfx: None,
         lut: None,
     };
     let req = ClipRequest {

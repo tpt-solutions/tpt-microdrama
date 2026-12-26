@@ -67,12 +67,16 @@ pub struct Clip {
     /// Subtitle lines, timed relative to the clip start.
     #[serde(default)]
     pub dialogue: Vec<Line>,
-    /// Voiceover WAV (48 kHz) for this clip.
+    /// Voiceover audio for this clip: WAV, FLAC, MP3, Opus or Vorbis, any sample rate.
     #[serde(default)]
     pub voiceover: Option<PathBuf>,
-    /// Background music WAV (48 kHz) for this clip.
+    /// Background music audio for this clip, same formats as `voiceover`.
     #[serde(default)]
     pub music: Option<PathBuf>,
+    /// Ambient sound effects for this clip, same formats. Layered under the
+    /// voiceover at a lower level than the music.
+    #[serde(default)]
+    pub sfx: Option<PathBuf>,
     /// 3D LUT in `.cube` format applied to this clip.
     #[serde(default)]
     pub lut: Option<PathBuf>,

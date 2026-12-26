@@ -16,6 +16,7 @@ pub mod export;
 pub mod frame;
 pub mod mixer;
 pub mod pipeline;
+pub mod resample;
 pub mod script;
 pub mod typesetter;
 
