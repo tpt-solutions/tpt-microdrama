@@ -91,3 +91,25 @@ Option 1 is what the spike assumes. The decision belongs to the project owner.
 3. Download SD 1.5 weights (about 4 GB, under CreativeML OpenRAIL-M). This needs
    explicit approval, because it is a large download and the license has use
    restrictions. Nothing has been downloaded.
+
+## Update: option B chosen (raw Vulkan through `ash`)
+
+The license decision is made: **option 2**, drop wgpu and use raw Vulkan through
+`ash` (MIT OR Apache-2.0). Shaders are GLSL compiled ahead of time to SPIR-V with
+`glslc`, and the `.comp` and `.spv` files are committed. The results below are
+from `spike/vk-probe` on the RTX 3050. They supersede the wgpu numbers above.
+
+| Kernel (2048³, 10 iterations) | ms/iter | TFLOP/s | Max error vs CPU (128³) |
+|---|---|---|---|
+| f32, scalar register-blocked | 7.1 to 7.4 | 2.34 to 2.41 | 7.2e-7 |
+| f16, cooperative matrix, untiled | 5.2 to 5.5 | 3.13 to 3.27 | 2.4e-6 (f16-rounded inputs) |
+| f16, cooperative matrix, 64x64 shared-memory tile | 2.0 | **8.47** | 2.4e-6 (f16-rounded inputs) |
+
+The tiled kernel uses a 64x64 block in shared memory, four 32-lane subgroups, and
+four 16x16 f32 accumulators per subgroup. It assumes a subgroup size of 32, which
+the RTX 3050 has. The kernel is not yet on the render path.
+
+The first two next steps above (packed-f16 GEMM and implicit-GEMM convolution)
+are superseded: the tiled cooperative-matrix GEMM replaces the packed kernel, and
+the convolution still needs measuring on the chosen model's layer shapes. Step 3
+is blocked on choosing an open-license model (decision 2). SD 1.5 is excluded.

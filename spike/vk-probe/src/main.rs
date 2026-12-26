@@ -448,6 +448,7 @@ fn main() {
 
         let f32k = load_kernel(&gpu, include_bytes!("../shaders/gemm_f32.spv"));
         let f16k = load_kernel(&gpu, include_bytes!("../shaders/gemm_coopmat_f16.spv"));
+        let f16t = load_kernel(&gpu, include_bytes!("../shaders/gemm_coopmat_f16_tiled.spv"));
 
         // Correctness, f32 scalar kernel on 128^3 and coopmat f16 on 128^3.
         let n = 128usize;
@@ -488,6 +489,16 @@ fn main() {
         let err16 = got16.iter().zip(&ref16).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
         println!("coopmat f16 GEMM max abs error vs CPU on f16-rounded inputs (128^3): {err16:.2e}");
 
+        // Tiled kernel: 64x64 blocks, so n must be a multiple of 64.
+        dispatch(&gpu, &f16t, [ab16, bb16, cb], [n as u32, n as u32, n as u32], [(n / 64) as u32, (n / 64) as u32, 1], 1);
+        let got_t: Vec<f32> = gpu
+            .download(cb, out_size)
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let err_t = got_t.iter().zip(&ref16).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        println!("tiled coopmat f16 GEMM max abs error vs CPU (128^3): {err_t:.2e}");
+
         // Throughput, 2048^3.
         let s = 2048usize;
         let flops = 2.0 * (s as f64).powi(3);
@@ -508,6 +519,9 @@ fn main() {
         let (hb, _) = gpu.upload(&big_b.iter().flat_map(|&x| f32_to_f16_bits(x).to_le_bytes()).collect::<Vec<u8>>());
         let t16 = dispatch(&gpu, &f16k, [ha, hb, cbig.0], [s as u32, s as u32, s as u32], [(s / 16) as u32, (s / 16) as u32, 1], iters) / iters as f64;
         println!("coopmat f16 GEMM {s}^3: {:.2} ms/iter, {:.2} TFLOP/s", t16 * 1e3, flops / t16 / 1e12);
+
+        let tt = dispatch(&gpu, &f16t, [ha, hb, cbig.0], [s as u32, s as u32, s as u32], [(s / 64) as u32, (s / 64) as u32, 1], iters) / iters as f64;
+        println!("tiled coopmat f16 GEMM {s}^3: {:.2} ms/iter, {:.2} TFLOP/s", tt * 1e3, flops / tt / 1e12);
 
         gpu.device.device_wait_idle().unwrap();
     }
