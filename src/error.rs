@@ -21,6 +21,8 @@ pub enum Error {
     Encode(String),
     /// The MP4 container could not be written.
     Mux(String),
+    /// Model weights or their config do not match the expected architecture.
+    Model(String),
     /// A stage needed more GPU or buffer memory than the budget allows.
     Budget {
         /// Bytes the stage asked for.
@@ -43,6 +45,7 @@ impl fmt::Display for Error {
             Error::Lut(m) => write!(f, "LUT error: {m}"),
             Error::Encode(m) => write!(f, "encode error: {m}"),
             Error::Mux(m) => write!(f, "mux error: {m}"),
+            Error::Model(m) => write!(f, "model error: {m}"),
             Error::Budget {
                 requested,
                 available,

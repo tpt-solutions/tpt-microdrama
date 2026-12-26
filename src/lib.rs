@@ -13,10 +13,12 @@ pub mod colorist;
 pub mod diffusion;
 pub mod error;
 pub mod export;
+pub mod flux2;
 pub mod frame;
 pub mod mixer;
 pub mod pipeline;
 pub mod resample;
+pub mod safetensors;
 pub mod script;
 pub mod typesetter;
 
