@@ -1,0 +1,24 @@
+[package]
+name = "tpt-microdrama"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT OR Apache-2.0"
+authors = ["TPT Solutions"]
+description = "Local-first orchestration engine for generating AI-driven vertical short dramas."
+publish = false
+
+[dependencies]
+# TPT crates, used as path dependencies from the Open Source folder.
+tpt-kinetix-core = { path = "../tpt-kinetix/tpt-kinetix-core" }
+tpt-kinetix-av1 = { path = "../tpt-kinetix/tpt-kinetix-av1" }
+tpt-kinetix-demux = { path = "../tpt-kinetix/tpt-kinetix-demux" }
+tpt-av-cadence-core = { path = "../tpt-cadence/tpt-av-cadence-core" }
+tpt-av-cadence-wav = { path = "../tpt-cadence/tpt-av-cadence-wav" }
+tpt-av-cadence-flac = { path = "../tpt-cadence/tpt-av-cadence-flac" }
+tpt-av-cadence-mp3 = { path = "../tpt-cadence/tpt-av-cadence-mp3" }
+tpt-av-cadence-opus = { path = "../tpt-cadence/tpt-av-cadence-opus" }
+tpt-av-cadence-vorbis = { path = "../tpt-cadence/tpt-av-cadence-vorbis" }
+tpt-av-cadence-ogg = { path = "../tpt-cadence/tpt-av-cadence-ogg" }
+tpt-colour-core = { path = "../tpt-colour/crates/tpt-colour-core" }
+tpt-media-format = { path = "../tpt-media/containers/tpt-container" }

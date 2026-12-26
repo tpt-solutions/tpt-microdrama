@@ -1,0 +1,17 @@
+# Build output
+target/
+
+# Downloaded model weights (fetched at runtime, never committed)
+models/
+*.safetensors
+*.ckpt
+*.pt
+
+# Rendered output
+output/
+*.mp4
+
+# Local tooling
+.idea/
+.vscode/
+*.log

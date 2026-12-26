@@ -1,13 +1,14 @@
 Design Specification: tpt-microdrama
 Version: 1.0.0 (Release Candidate)
 Author: PhillipC05 (tpt-solutions)
-License: MIT (Strictly No Apache-Only Dependencies)
-Target Hardware: RTX 3050 (8GB VRAM)
+License: MIT OR Apache-2.0 (dual). Copyright TPT Solutions. No Apache-only, MPL, or GPL dependencies.
+Target Hardware: RTX 3050 (8GB VRAM). CPU-only AV1 encode (no hardware AV1 encode on this card).
+Output: 1080x1920 vertical (9:16 MP4).
 Core Stack: tpt-kinetix, tpt-cadence, tpt-media, tpt-appfront, tpt-colour, tpt-text
 1. Executive Summary
-tpt-microdrama is a high-performance, local-first orchestration engine for generating AI-driven vertical short dramas. It transforms text scripts into YouTube-ready MP4s by leveraging a pure-Rust, zero-copy media pipeline. It is designed to run efficiently on consumer hardware (8GB VRAM) while maintaining a strict MIT license footprint.
+tpt-microdrama is a high-performance, local-first orchestration engine for generating AI-driven vertical short dramas. It transforms text scripts into YouTube-ready MP4s by leveraging a pure-Rust, zero-copy media pipeline. It is designed to run efficiently on consumer hardware (8GB VRAM) while maintaining a strict permissive license footprint (MIT or Apache-2.0).
 2. Core Principles
-Pure Rust & MIT-Only: No Python, no PyTorch, no Apache-licensed ML frameworks. All inference is handled via custom WGSL shaders or MIT-licensed crates.
+Pure Rust & Permissive-Only: No Python, no PyTorch, no Apache-only ML frameworks. All inference is handled via custom WGSL shaders or MIT/Apache-2.0 dual-licensed crates. AAC is excluded entirely for licensing reasons.
 Zero-Copy Pipeline: Data remains in GPU memory (tpt-kinetix textures) from generation through post-production until the final encode.
 Memory-Safe Orchestration: Uses a "Ping-Pong" buffer system to ensure VRAM usage never exceeds 6.5GB on an 8GB card.
 End-to-End Automation: Handles character consistency, color grading, audio mixing, subtitling, and metadata injection automatically.
@@ -30,10 +31,10 @@ tpt-microdrama/
 ├── assets/             # LUTs, fonts, and default LoRAs
 └── examples/           # Sample scripts
 
-3.2 Key Dependencies (Strictly MIT)
-tpt-kinetix: GPU texture management and compute shaders (via wgpu MIT path).
-tpt-cadence: Pure Rust audio DSP (symphonia, rubato).
-tpt-media: Pure Rust codec handling (mp4, h264-reader).
+3.2 Key Dependencies (Permissive: MIT or Apache-2.0 dual)
+tpt-kinetix: GPU texture management and compute shaders (via wgpu MIT path). AV1 encode via tpt-kinetix-av1 (rav1e, BSD-2-Clause). Container demux via tpt-kinetix-demux (MP4, MKV, MPEG-TS, OGG).
+tpt-cadence: Pure Rust audio decode/encode (WAV, FLAC, MP3, Opus, Vorbis, Ogg). Replaces symphonia. AAC excluded.
+tpt-media: Pure Rust MP4 muxing (tpt-media-format).
 tpt-appfront: Native UI shell (egui, winit MIT path).
 tpt-colour: Color space conversion and LUT application.
 tpt-text: Hardware-accelerated glyph rendering.
@@ -49,13 +50,13 @@ Typesetter (tpt-text): Burns animated, "karaoke-style" subtitles directly onto G
 Mixer (tpt-cadence): Layers voiceover, ambient SFX, and background music with auto-ducking.
 4.3 The Export Module (tpt-media)
 Purpose: Encodes final output without external tools like FFmpeg.
-Tech: Uses pure Rust H.264 encoding and MP4 muxing.
+Tech: Uses pure Rust AV1 encoding (tuned rav1e via tpt-kinetix-av1) and MP4 muxing. No H.264.
 Metadata: Injects title, description, and tags for YouTube optimization.
 5. Performance Targets (RTX 3050 8GB)
 VRAM Peak: ~6.5GB (OS + Model + Double-Buffered Textures).
 Generation Speed: ~45 seconds per 2-second clip.
-Export Speed: Real-time (via hardware-assisted encoding paths).
-License: 100% MIT-compliant binary.
+Export Speed: To be measured at 1080x1920 on the target CPU. Real-time export is not assumed (no hardware AV1 encode on RTX 3050).
+License: 100% permissive (MIT OR Apache-2.0) dependency tree, enforced by cargo-deny.
 6. Workflow Example
 Input: User provides script.yaml and a character description.
 Generation: tpt-diffusion generates raw clips using IP-Adapter for consistency.
@@ -63,6 +64,6 @@ Enhancement: tpt-kinetix applies upscaling and LUTs in-GPU.
 Audio/Subs: tpt-cadence mixes audio; tpt-text renders subtitles.
 Output: tpt-media muxes everything into episode_01.mp4 with metadata.
 7. Why This Is Unique
-Legal Purity: Unlike ComfyUI or Stable Diffusion WebUI, this tool has no Apache/GPL contamination.
+Legal Purity: Unlike ComfyUI or Stable Diffusion WebUI, this tool has no Apache-only, GPL, or MPL contamination. Model weights are downloaded at runtime and never bundled.
 Hardware Efficiency: Custom WGSL shaders are optimized specifically for the RTX 3050's architecture.
 Integrated Ecosystem: Leverages your existing tpt crates for a unified, memory-safe experience.

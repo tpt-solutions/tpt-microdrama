@@ -21,13 +21,13 @@ Source of truth: [spec.txt](spec.txt). Tick items as they finish.
 
 ## Phase 0: Housekeeping
 
-- [ ] Update [spec.txt](spec.txt): license line, Apache wording, H.264 to AV1, weights handling, `tpt-text` prerequisite
+- [x] Update [spec.txt](spec.txt): license line, Apache wording, H.264 to AV1, AAC excluded, 1080x1920, weights handling
 - [x] `git init` in this folder
-- [ ] Add `LICENSE-MIT` and `LICENSE-APACHE` (copyright "TPT Solutions")
-- [ ] Create `Cargo.toml` with `license = "MIT OR Apache-2.0"` and path deps to the tpt crates
-- [ ] Add `deny.toml` for cargo-deny: allow MIT, Apache-2.0 (only as part of a dual license), BSD-2/3, ISC, Zlib, Unicode. Fail on Apache-2.0-only and MPL-2.0.
-- [ ] Add `README.md` (license section, dependency policy, model-weights note)
-- [ ] Add `.gitignore` (`target/`, model weights, output MP4s)
+- [x] Add `LICENSE-MIT` and `LICENSE-APACHE` (copyright "TPT Solutions")
+- [x] Create `Cargo.toml` with `license = "MIT OR Apache-2.0"` and path deps to the tpt crates (+ placeholder `src/lib.rs`)
+- [x] Add `deny.toml` for cargo-deny: allow MIT, BSD-2/3, ISC, Zlib, Unicode, NCSA. Plain Apache-2.0 is not allowed, so Apache-only fails. `cargo deny check licenses` passes.
+- [x] Add `README.md` (license section, dependency policy, model-weights note)
+- [x] Add `.gitignore` (`target/`, model weights, output MP4s)
 
 ## Phase 1: tpt-text (prerequisite)
 
