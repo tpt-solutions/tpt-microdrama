@@ -1,0 +1,23 @@
+#version 450
+// Copies a rows x cols block between two row-major buffers. Each side has its own
+// width and its own top-left corner, so this slices columns, takes row ranges,
+// and concatenates.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer BufSrc { float src[]; };
+layout(std430, binding = 1) writeonly buffer BufDst { float dst[]; };
+layout(push_constant) uniform P {
+    uint n;        // rows * cols
+    uint cols;
+    uint src_w; uint src_row; uint src_col;
+    uint dst_w; uint dst_row; uint dst_col;
+} p;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= p.n) {
+        return;
+    }
+    uint r = gid / p.cols;
+    uint c = gid % p.cols;
+    dst[(p.dst_row + r) * p.dst_w + p.dst_col + c] = src[(p.src_row + r) * p.src_w + p.src_col + c];
+}

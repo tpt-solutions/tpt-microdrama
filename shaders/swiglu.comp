@@ -1,0 +1,20 @@
+#version 450
+// out[r, c] = silu(in[r, off + c]) * in[r, off + half + c], where `in` has row
+// stride `stride`. Reads one contiguous slice of each row, so the feed-forward
+// gate and up halves can come from one fused projection.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer BufIn { float inp[]; };
+layout(std430, binding = 1) writeonly buffer BufOut { float o[]; };
+layout(push_constant) uniform P { uint n; uint half_dim; uint stride; uint off; } p;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= p.n) {
+        return;
+    }
+    uint r = gid / p.half_dim;
+    uint c = gid % p.half_dim;
+    float a = inp[r * p.stride + p.off + c];
+    float b = inp[r * p.stride + p.off + p.half_dim + c];
+    o[gid] = a / (1.0 + exp(-a)) * b;
+}

@@ -1,0 +1,29 @@
+#version 450
+// FLUX.2 rotary embedding with per-token tables. x is [seq, heads, hd], rotated in
+// place. Pairs are interleaved: (x[2j], x[2j+1]). cos and sin are [seq, hd] and
+// already hold each frequency twice (repeat-interleaved), as diffusers builds them.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer BufX { float x[]; };
+layout(std430, binding = 1) readonly buffer BufCos { float cs[]; };
+layout(std430, binding = 2) readonly buffer BufSin { float sn[]; };
+layout(push_constant) uniform P { uint seq; uint heads; uint hd; } p;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint half_hd = p.hd / 2u;
+    uint per_pos = p.heads * half_hd;
+    if (gid >= p.seq * per_pos) {
+        return;
+    }
+    uint pos = gid / per_pos;
+    uint rem = gid % per_pos;
+    uint head = rem / half_hd;
+    uint j = rem % half_hd;
+    uint base = (pos * p.heads + head) * p.hd + 2u * j;
+    float c = cs[pos * p.hd + 2u * j];
+    float s = sn[pos * p.hd + 2u * j];
+    float x0 = x[base];
+    float x1 = x[base + 1u];
+    x[base] = x0 * c - x1 * s;
+    x[base + 1u] = x1 * c + x0 * s;
+}

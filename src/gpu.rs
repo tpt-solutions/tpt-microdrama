@@ -21,6 +21,11 @@ const ROPE: &[u8] = include_bytes!("../shaders/rope.spv");
 const ATTENTION: &[u8] = include_bytes!("../shaders/attention.spv");
 const SILU_MUL: &[u8] = include_bytes!("../shaders/silu_mul.spv");
 const ADD: &[u8] = include_bytes!("../shaders/add.spv");
+const LN_MODULATE: &[u8] = include_bytes!("../shaders/ln_modulate.spv");
+const GATED_ADD: &[u8] = include_bytes!("../shaders/gated_add.spv");
+const SWIGLU: &[u8] = include_bytes!("../shaders/swiglu.spv");
+const STRIDED_COPY: &[u8] = include_bytes!("../shaders/strided_copy.spv");
+const ROPE_TABLE: &[u8] = include_bytes!("../shaders/rope_table.spv");
 
 fn vk_err(what: &str, e: vk::Result) -> Error {
     Error::Model(format!("Vulkan: {what} failed: {e:?}"))
@@ -409,7 +414,23 @@ impl Kernel {
     }
 }
 
-/// The compute kernels the Qwen3 forward pass needs.
+/// A rectangular place inside a row-major buffer: its row width and the
+/// top-left corner of the block. Used by [`Ops::copy`].
+#[derive(Clone, Copy)]
+pub struct View {
+    pub width: usize,
+    pub row: usize,
+    pub col: usize,
+}
+
+impl View {
+    /// The whole buffer, row-major with `width` columns.
+    pub fn at(width: usize) -> View {
+        View { width, row: 0, col: 0 }
+    }
+}
+
+/// The compute kernels the transformer forward passes need.
 pub struct Ops {
     gemm: Kernel,
     rmsnorm: Kernel,
@@ -417,6 +438,11 @@ pub struct Ops {
     attention: Kernel,
     silu_mul: Kernel,
     add: Kernel,
+    ln_modulate: Kernel,
+    gated_add: Kernel,
+    swiglu: Kernel,
+    strided_copy: Kernel,
+    rope_table: Kernel,
 }
 
 fn words(xs: &[u32]) -> Vec<u8> {
@@ -434,9 +460,14 @@ impl Ops {
             gemm: gpu.kernel(GEMM, 3, 12)?,
             rmsnorm: gpu.kernel(RMSNORM, 3, 8)?,
             rope: gpu.kernel(ROPE, 1, 16)?,
-            attention: gpu.kernel(ATTENTION, 4, 20)?,
+            attention: gpu.kernel(ATTENTION, 4, 24)?,
             silu_mul: gpu.kernel(SILU_MUL, 2, 4)?,
             add: gpu.kernel(ADD, 2, 4)?,
+            ln_modulate: gpu.kernel(LN_MODULATE, 4, 8)?,
+            gated_add: gpu.kernel(GATED_ADD, 3, 8)?,
+            swiglu: gpu.kernel(SWIGLU, 2, 16)?,
+            strided_copy: gpu.kernel(STRIDED_COPY, 2, 32)?,
+            rope_table: gpu.kernel(ROPE_TABLE, 3, 12)?,
         })
     }
 
@@ -448,6 +479,11 @@ impl Ops {
         self.attention.destroy(gpu);
         self.silu_mul.destroy(gpu);
         self.add.destroy(gpu);
+        self.ln_modulate.destroy(gpu);
+        self.gated_add.destroy(gpu);
+        self.swiglu.destroy(gpu);
+        self.strided_copy.destroy(gpu);
+        self.rope_table.destroy(gpu);
     }
 
     /// `C[rows, out] = A[rows, in] * W[out, in]^T`, where W is raw bf16 (see [`Gpu::upload_bytes`]).
@@ -472,7 +508,8 @@ impl Ops {
         Ok(y)
     }
 
-    /// Rotary embedding, in place on `v` (`[seq, heads, hd]`).
+    /// Rotary embedding, in place on `v` (`[seq, heads, hd]`), with positions
+    /// `0..seq` and the Qwen3 half-split convention.
     pub fn rope(&self, gpu: &Gpu, v: &Buf, seq: usize, heads: usize, hd: usize, theta: f32) -> Result<()> {
         let mut push = words(&[seq as u32, heads as u32, hd as u32]);
         push.extend_from_slice(&theta.to_le_bytes());
@@ -480,12 +517,31 @@ impl Ops {
         gpu.dispatch(&self.rope, &[v], &push, [groups_for(total, 64), 1, 1])
     }
 
-    /// Causal grouped-query attention. `dims` is `(seq, nh, nkv, hd)`. Returns `[seq, nh, hd]`.
-    pub fn attention(&self, gpu: &Gpu, q: &Buf, k: &Buf, v: &Buf, dims: (usize, usize, usize, usize)) -> Result<Buf> {
+    /// Interleaved rotary embedding with per-token tables, in place on `v`
+    /// (`[seq, heads, hd]`). `cos` and `sin` are `[seq, hd]`.
+    pub fn rope_table(&self, gpu: &Gpu, v: &Buf, cos: &Buf, sin: &Buf, dims: (usize, usize, usize)) -> Result<()> {
+        let (seq, heads, hd) = dims;
+        let push = words(&[seq as u32, heads as u32, hd as u32]);
+        let total = seq * heads * (hd / 2);
+        gpu.dispatch(&self.rope_table, &[v, cos, sin], &push, [groups_for(total, 64), 1, 1])
+    }
+
+    /// Grouped-query attention, causal or full. `dims` is `(seq, nh, nkv, hd)`.
+    /// Returns `[seq, nh, hd]`.
+    pub fn attention(
+        &self,
+        gpu: &Gpu,
+        q: &Buf,
+        k: &Buf,
+        v: &Buf,
+        dims: (usize, usize, usize, usize),
+        causal: bool,
+    ) -> Result<Buf> {
         let (seq, nh, nkv, hd) = dims;
         let out = gpu.alloc_f32(seq * nh * hd)?;
         let mut push = words(&[seq as u32, nh as u32, nkv as u32, hd as u32]);
         push.extend_from_slice(&(1.0 / (hd as f32).sqrt()).to_le_bytes());
+        push.extend_from_slice(&words(&[causal as u32]));
         gpu.dispatch(&self.attention, &[q, k, v, &out], &push, [groups_for(seq * nh, 64), 1, 1])?;
         Ok(out)
     }
@@ -498,6 +554,61 @@ impl Ops {
     /// `x += y`, in place on `x`.
     pub fn add_assign(&self, gpu: &Gpu, x: &Buf, y: &Buf, n: usize) -> Result<()> {
         gpu.dispatch(&self.add, &[x, y], &words(&[n as u32]), [groups_for(n, 256), 1, 1])
+    }
+
+    /// LayerNorm without affine, then `(1 + scale) * n + shift`, one row at a time.
+    /// `scale` and `shift` are `[dim]`. Returns `[rows, dim]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ln_modulate(
+        &self,
+        gpu: &Gpu,
+        x: &Buf,
+        rows: usize,
+        dim: usize,
+        scale: &Buf,
+        shift: &Buf,
+        eps: f32,
+    ) -> Result<Buf> {
+        let y = gpu.alloc_f32(rows * dim)?;
+        let mut push = (dim as u32).to_le_bytes().to_vec();
+        push.extend_from_slice(&eps.to_le_bytes());
+        gpu.dispatch(&self.ln_modulate, &[x, scale, shift, &y], &push, [rows as u32, 1, 1])?;
+        Ok(y)
+    }
+
+    /// `x += gate * y` with a per-feature `gate` of length `dim`, in place on `x`.
+    pub fn gated_add(&self, gpu: &Gpu, x: &Buf, gate: &Buf, y: &Buf, rows: usize, dim: usize) -> Result<()> {
+        let n = rows * dim;
+        let push = words(&[n as u32, dim as u32]);
+        gpu.dispatch(&self.gated_add, &[x, gate, y], &push, [groups_for(n, 256), 1, 1])
+    }
+
+    /// SwiGLU over `rows` rows of a `[rows, stride]` buffer. Reads columns
+    /// `off..off+2*half` of each row and returns `[rows, half]`.
+    pub fn swiglu(&self, gpu: &Gpu, input: &Buf, rows: usize, stride: usize, off: usize, half: usize) -> Result<Buf> {
+        let n = rows * half;
+        let out = gpu.alloc_f32(n)?;
+        let push = words(&[n as u32, half as u32, stride as u32, off as u32]);
+        gpu.dispatch(&self.swiglu, &[input, &out], &push, [groups_for(n, 256), 1, 1])?;
+        Ok(out)
+    }
+
+    /// Copies a `rows x cols` block from `src` (seen through `from`) into `dst`
+    /// (seen through `to`). Used for slicing columns, row ranges, and joining.
+    pub fn copy(&self, gpu: &Gpu, src: &Buf, from: View, dst: &Buf, to: View, extent: (usize, usize)) -> Result<()> {
+        let (rows, cols) = extent;
+        let n = rows * cols;
+        let push = words(&[
+            n as u32,
+            cols as u32,
+            from.width as u32,
+            from.row as u32,
+            from.col as u32,
+            to.width as u32,
+            to.row as u32,
+            to.col as u32,
+        ]);
+        gpu.dispatch(&self.strided_copy, &[src, dst], &push, [groups_for(n, 256), 1, 1])
     }
 }
 
@@ -624,7 +735,7 @@ mod tests {
         let qb = g.upload_f32(&q).unwrap();
         let kb = g.upload_f32(&k).unwrap();
         let vb = g.upload_f32(&v).unwrap();
-        let ob = ops.attention(&g, &qb, &kb, &vb, (seq, nh, nkv, hd)).unwrap();
+        let ob = ops.attention(&g, &qb, &kb, &vb, (seq, nh, nkv, hd), true).unwrap();
         let got = g.download_f32(&ob, seq * nh * hd).unwrap();
         let want = qwen3::causal_attention(&q, &k, &v, seq, nh, nkv, hd);
         assert_close("attention", &got, &want);

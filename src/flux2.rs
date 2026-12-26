@@ -24,6 +24,9 @@ pub struct TransformerConfig {
     pub joint_attention_dim: usize,
     pub mlp_ratio: f64,
     pub timestep_guidance_channels: usize,
+    pub eps: f64,
+    pub rope_theta: f64,
+    pub axes_dims_rope: Vec<usize>,
 }
 
 impl TransformerConfig {
@@ -150,6 +153,9 @@ mod tests {
             joint_attention_dim: 7680,
             mlp_ratio: 3.0,
             timestep_guidance_channels: 256,
+            eps: 1e-6,
+            rope_theta: 2000.0,
+            axes_dims_rope: vec![32, 32, 32, 32],
         }
     }
 

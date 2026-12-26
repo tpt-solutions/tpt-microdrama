@@ -14,6 +14,7 @@ pub mod diffusion;
 pub mod error;
 pub mod export;
 pub mod flux2;
+pub mod flux2_gpu;
 pub mod gpu;
 pub mod frame;
 pub mod mixer;

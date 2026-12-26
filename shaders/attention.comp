@@ -1,5 +1,5 @@
 #version 450
-// Causal grouped-query attention. One invocation per (query position, query head).
+// Grouped-query attention, causal or full. One invocation per (query position, query head).
 // Three passes over the keys (max, denominator, weighted sum) so no per-thread
 // score array is needed.
 layout(local_size_x = 64) in;
@@ -7,7 +7,7 @@ layout(std430, binding = 0) readonly buffer BufQ { float q[]; };
 layout(std430, binding = 1) readonly buffer BufK { float k[]; };
 layout(std430, binding = 2) readonly buffer BufV { float v[]; };
 layout(std430, binding = 3) writeonly buffer BufO { float o[]; };
-layout(push_constant) uniform P { uint seq; uint nh; uint nkv; uint hd; float scale; } p;
+layout(push_constant) uniform P { uint seq; uint nh; uint nkv; uint hd; float scale; uint causal; } p;
 
 void main() {
     uint gid = gl_GlobalInvocationID.x;
@@ -18,9 +18,10 @@ void main() {
     uint head = gid % p.nh;
     uint kv = head / (p.nh / p.nkv);
     uint qbase = (i * p.nh + head) * p.hd;
+    uint lim = p.causal != 0u ? i + 1u : p.seq;
 
     float mx = -3.4e38;
-    for (uint j = 0u; j <= i; ++j) {
+    for (uint j = 0u; j < lim; ++j) {
         uint kbase = (j * p.nkv + kv) * p.hd;
         float s = 0.0;
         for (uint d = 0u; d < p.hd; ++d) {
@@ -29,7 +30,7 @@ void main() {
         mx = max(mx, s * p.scale);
     }
     float denom = 0.0;
-    for (uint j = 0u; j <= i; ++j) {
+    for (uint j = 0u; j < lim; ++j) {
         uint kbase = (j * p.nkv + kv) * p.hd;
         float s = 0.0;
         for (uint d = 0u; d < p.hd; ++d) {
@@ -41,7 +42,7 @@ void main() {
     for (uint d = 0u; d < p.hd; ++d) {
         o[obase + d] = 0.0;
     }
-    for (uint j = 0u; j <= i; ++j) {
+    for (uint j = 0u; j < lim; ++j) {
         uint kbase = (j * p.nkv + kv) * p.hd;
         float s = 0.0;
         for (uint d = 0u; d < p.hd; ++d) {

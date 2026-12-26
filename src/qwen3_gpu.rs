@@ -104,7 +104,7 @@ fn block(gpu: &Gpu, ops: &Ops, weights: &Weights, c: &Config, l: usize, x: Buf, 
     ops.rope(gpu, &q_normed, seq, nh, hd, c.rope_theta)?;
     ops.rope(gpu, &k_normed, seq, nkv, hd, c.rope_theta)?;
 
-    let attn = ops.attention(gpu, &q_normed, &k_normed, &v, (seq, nh, nkv, hd))?;
+    let attn = ops.attention(gpu, &q_normed, &k_normed, &v, (seq, nh, nkv, hd), true)?;
     gpu.free(q_normed);
     gpu.free(k_normed);
     gpu.free(v);

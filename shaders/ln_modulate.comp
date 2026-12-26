@@ -1,0 +1,50 @@
+#version 450
+// One workgroup per row: y = LayerNorm(x) * (1 + scale) + shift, with no learned
+// affine in the norm. scale and shift are per-feature vectors shared by all rows.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer BufX { float x[]; };
+layout(std430, binding = 1) readonly buffer BufScale { float scale[]; };
+layout(std430, binding = 2) readonly buffer BufShift { float shift[]; };
+layout(std430, binding = 3) writeonly buffer BufY { float y[]; };
+layout(push_constant) uniform P { uint dim; float eps; } p;
+
+shared float partial[128];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint base = row * p.dim;
+
+    float s = 0.0;
+    for (uint i = t; i < p.dim; i += 128u) {
+        s += x[base + i];
+    }
+    partial[t] = s;
+    barrier();
+    for (uint st = 64u; st > 0u; st >>= 1u) {
+        if (t < st) {
+            partial[t] += partial[t + st];
+        }
+        barrier();
+    }
+    float mean = partial[0] / float(p.dim);
+    barrier();
+
+    float v = 0.0;
+    for (uint i = t; i < p.dim; i += 128u) {
+        float d = x[base + i] - mean;
+        v += d * d;
+    }
+    partial[t] = v;
+    barrier();
+    for (uint st = 64u; st > 0u; st >>= 1u) {
+        if (t < st) {
+            partial[t] += partial[t + st];
+        }
+        barrier();
+    }
+    float inv = inversesqrt(partial[0] / float(p.dim) + p.eps);
+    for (uint i = t; i < p.dim; i += 128u) {
+        y[base + i] = (x[base + i] - mean) * inv * (1.0 + scale[i]) + shift[i];
+    }
+}
