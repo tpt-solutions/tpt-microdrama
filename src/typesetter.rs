@@ -467,4 +467,64 @@ mod tests {
         assert_eq!(at(5, 5), 255);
         assert_eq!(at(-1, -1), 0);
     }
+
+    const FONT: &[u8] = include_bytes!("../assets/fonts/NotoSans-Regular.ttf");
+
+    /// 64-bit FNV-1a, enough to detect any change in the rendered bytes.
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+
+    /// Renders the sample subtitle with the middle word active.
+    fn render_sample() -> Frame {
+        let l = line("The last train already left.", 0.2, 1.8);
+        let words = karaoke_timings(&l);
+        let mut renderer = SubtitleRenderer::new(FONT.to_vec()).unwrap();
+        let layout = renderer.layout(&l.text).unwrap();
+        let mut frame = Frame::solid(FRAME_WIDTH, FRAME_HEIGHT, [0, 0, 0]);
+        renderer.draw(&mut frame, &layout, &words, active_word(&words, 1.0));
+        frame
+    }
+
+    /// Golden test: the subtitle frame is compared against a hash of a known-good
+    /// render. Changing the font, sizes, colours, or rasteriser changes the hash;
+    /// update [`GOLDEN_HASH`] only after checking the new frame by eye.
+    const GOLDEN_HASH: u64 = 0x6c81_edf5_80dd_1d20;
+
+    #[test]
+    fn subtitle_frame_matches_golden_hash() {
+        let frame = render_sample();
+        let got = fnv1a(&frame.rgba);
+        assert_eq!(
+            got, GOLDEN_HASH,
+            "subtitle render changed; new hash is {got:#018x}"
+        );
+    }
+
+    #[test]
+    fn subtitle_block_is_horizontally_centred() {
+        let frame = render_sample();
+        let w = frame.width as usize;
+        let mut sum = 0f64;
+        let mut count = 0f64;
+        for y in 0..frame.height as usize {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                // The background is black and the shadow is black, so any
+                // non-black pixel is text, including the highlighted word.
+                if frame.rgba[i] | frame.rgba[i + 1] | frame.rgba[i + 2] != 0 {
+                    sum += x as f64;
+                    count += 1.0;
+                }
+            }
+        }
+        assert!(count > 0.0, "no white text pixels were drawn");
+        let centre = sum / count;
+        assert!(
+            (centre - f64::from(FRAME_WIDTH) / 2.0).abs() < 40.0,
+            "text centroid at x={centre:.1}"
+        );
+    }
 }
