@@ -1,0 +1,68 @@
+Design Specification: tpt-microdrama
+Version: 1.0.0 (Release Candidate)
+Author: PhillipC05 (tpt-solutions)
+License: MIT (Strictly No Apache-Only Dependencies)
+Target Hardware: RTX 3050 (8GB VRAM)
+Core Stack: tpt-kinetix, tpt-cadence, tpt-media, tpt-appfront, tpt-colour, tpt-text
+1. Executive Summary
+tpt-microdrama is a high-performance, local-first orchestration engine for generating AI-driven vertical short dramas. It transforms text scripts into YouTube-ready MP4s by leveraging a pure-Rust, zero-copy media pipeline. It is designed to run efficiently on consumer hardware (8GB VRAM) while maintaining a strict MIT license footprint.
+2. Core Principles
+Pure Rust & MIT-Only: No Python, no PyTorch, no Apache-licensed ML frameworks. All inference is handled via custom WGSL shaders or MIT-licensed crates.
+Zero-Copy Pipeline: Data remains in GPU memory (tpt-kinetix textures) from generation through post-production until the final encode.
+Memory-Safe Orchestration: Uses a "Ping-Pong" buffer system to ensure VRAM usage never exceeds 6.5GB on an 8GB card.
+End-to-End Automation: Handles character consistency, color grading, audio mixing, subtitling, and metadata injection automatically.
+3. System Architecture
+3.1 Crate Structure
+tpt-microdrama/
+├── Cargo.toml
+├── src/
+│   ├── lib.rs          # Public API
+│   ├── pipeline.rs     # Main state machine
+│   ├── diffusion/      # tpt-diffusion (Custom SD 1.5 runner)
+│   │   ├── unet.rs     # WGSL compute shaders
+│   │   └── vae.rs      # Latent space decoding
+│   ├── post_prod/
+│   │   ├── colorist.rs # tpt-colour LUT application
+│   │   ├── typesetter.rs # tpt-text subtitle rendering
+│   │   └── mixer.rs    # tpt-cadence audio layering
+│   └── export/
+│       └── muxer.rs    # tpt-media MP4/H.264 writing
+├── assets/             # LUTs, fonts, and default LoRAs
+└── examples/           # Sample scripts
+
+3.2 Key Dependencies (Strictly MIT)
+tpt-kinetix: GPU texture management and compute shaders (via wgpu MIT path).
+tpt-cadence: Pure Rust audio DSP (symphonia, rubato).
+tpt-media: Pure Rust codec handling (mp4, h264-reader).
+tpt-appfront: Native UI shell (egui, winit MIT path).
+tpt-colour: Color space conversion and LUT application.
+tpt-text: Hardware-accelerated glyph rendering.
+4. Functional Modules
+4.1 The Diffusion Engine (tpt-diffusion)
+Purpose: Generates raw video frames from text prompts.
+Model: Specialized SD 1.5 + AnimateDiff runner.
+Optimization: Uses FP16 precision and Layer Swapping to fit within 4GB VRAM, leaving room for post-production buffers.
+Consistency: Integrates IP-Adapter embeddings directly into the WGSL UNet shader to maintain character identity.
+4.2 The Post-Production Suite
+Colorist (tpt-colour): Applies cinematic LUTs to unify the visual style across all clips.
+Typesetter (tpt-text): Burns animated, "karaoke-style" subtitles directly onto GPU textures.
+Mixer (tpt-cadence): Layers voiceover, ambient SFX, and background music with auto-ducking.
+4.3 The Export Module (tpt-media)
+Purpose: Encodes final output without external tools like FFmpeg.
+Tech: Uses pure Rust H.264 encoding and MP4 muxing.
+Metadata: Injects title, description, and tags for YouTube optimization.
+5. Performance Targets (RTX 3050 8GB)
+VRAM Peak: ~6.5GB (OS + Model + Double-Buffered Textures).
+Generation Speed: ~45 seconds per 2-second clip.
+Export Speed: Real-time (via hardware-assisted encoding paths).
+License: 100% MIT-compliant binary.
+6. Workflow Example
+Input: User provides script.yaml and a character description.
+Generation: tpt-diffusion generates raw clips using IP-Adapter for consistency.
+Enhancement: tpt-kinetix applies upscaling and LUTs in-GPU.
+Audio/Subs: tpt-cadence mixes audio; tpt-text renders subtitles.
+Output: tpt-media muxes everything into episode_01.mp4 with metadata.
+7. Why This Is Unique
+Legal Purity: Unlike ComfyUI or Stable Diffusion WebUI, this tool has no Apache/GPL contamination.
+Hardware Efficiency: Custom WGSL shaders are optimized specifically for the RTX 3050's architecture.
+Integrated Ecosystem: Leverages your existing tpt crates for a unified, memory-safe experience.
