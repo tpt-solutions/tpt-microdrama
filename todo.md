@@ -10,6 +10,7 @@ Source of truth: [spec.txt](spec.txt). Tick items as they finish.
 - [x] Model weights (SD 1.5, AnimateDiff, IP-Adapter): downloaded at runtime, never bundled. The app shows their license on first run.
 - [x] Scope: vertical slice first, including diffusion (see Risks).
 - [x] Platform: Windows first, CLI first. egui UI comes after the slice. Linux stays buildable.
+- [x] Hardware: RTX 3050 (8 GB) only for v1. Other 8 GB GPU profiles come later.
 - [x] `tpt-text` gets built before the typesetter.
 - [x] tpt-* crates are local at `d:\Programming\1PRODUCTION\Open Source\` and are used as path dependencies. Five have code and are `MIT OR Apache-2.0`. `tpt-text` has no code yet.
 - [x] Git: local repo only. No GitHub push.
@@ -89,6 +90,7 @@ Source of truth: [spec.txt](spec.txt). Tick items as they finish.
 
 ## Later (after the vertical slice)
 
+- [ ] Other 8 GB GPU profiles: minimum spec, a `SHADER_F16` startup check, and tests on a non-NVIDIA card
 - [ ] egui native UI (tpt-appfront)
 - [ ] Linux and macOS builds
 - [ ] Hardware-assisted encoding paths

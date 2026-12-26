@@ -2,7 +2,7 @@ Design Specification: tpt-microdrama
 Version: 1.0.0 (Release Candidate)
 Author: PhillipC05 (tpt-solutions)
 License: MIT OR Apache-2.0 (dual). Copyright TPT Solutions. No Apache-only, MPL, or GPL dependencies.
-Target Hardware: RTX 3050 (8GB VRAM). CPU-only AV1 encode (no hardware AV1 encode on this card).
+Target Hardware: RTX 3050 (8GB VRAM) only for v1. Other 8GB GPU profiles are planned for later. CPU-only AV1 encode (no hardware AV1 encode on this card).
 Output: 1080x1920 vertical (9:16 MP4).
 Core Stack: tpt-kinetix, tpt-cadence, tpt-media, tpt-appfront, tpt-colour, tpt-text
 1. Executive Summary
