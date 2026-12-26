@@ -1,0 +1,63 @@
+#version 450
+// Register-blocked f32 GEMM: a 16x16 workgroup computes a 64x64 output tile,
+// each invocation a 4x4 block held in 16 scalar registers.
+// Requires m, n multiples of 64 and k a multiple of 16.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufA { float a[]; };
+layout(std430, binding = 1) readonly buffer BufB { float b[]; };
+layout(std430, binding = 2) writeonly buffer BufC { float c[]; };
+
+layout(push_constant) uniform Dims { uint m; uint n; uint k; } dims;
+
+shared float sa[1024];
+shared float sb[1024];
+
+void main() {
+    uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+    uint row0 = gl_WorkGroupID.y * 64u;
+    uint col0 = gl_WorkGroupID.x * 64u;
+
+    float c00 = 0.0, c01 = 0.0, c02 = 0.0, c03 = 0.0;
+    float c10 = 0.0, c11 = 0.0, c12 = 0.0, c13 = 0.0;
+    float c20 = 0.0, c21 = 0.0, c22 = 0.0, c23 = 0.0;
+    float c30 = 0.0, c31 = 0.0, c32 = 0.0, c33 = 0.0;
+
+    for (uint kt = 0u; kt < dims.k; kt += 16u) {
+        for (uint q = 0u; q < 4u; q++) {
+            uint idx = tid * 4u + q;
+            sa[idx] = a[(row0 + idx / 16u) * dims.k + kt + idx % 16u];
+        }
+        for (uint q = 0u; q < 4u; q++) {
+            uint idx = tid * 4u + q;
+            sb[idx] = b[(kt + idx / 64u) * dims.n + col0 + idx % 64u];
+        }
+        barrier();
+        for (uint k = 0u; k < 16u; k++) {
+            float a0 = sa[(gl_LocalInvocationID.y * 4u + 0u) * 16u + k];
+            float a1 = sa[(gl_LocalInvocationID.y * 4u + 1u) * 16u + k];
+            float a2 = sa[(gl_LocalInvocationID.y * 4u + 2u) * 16u + k];
+            float a3 = sa[(gl_LocalInvocationID.y * 4u + 3u) * 16u + k];
+            float b0 = sb[k * 64u + gl_LocalInvocationID.x * 4u + 0u];
+            float b1 = sb[k * 64u + gl_LocalInvocationID.x * 4u + 1u];
+            float b2 = sb[k * 64u + gl_LocalInvocationID.x * 4u + 2u];
+            float b3 = sb[k * 64u + gl_LocalInvocationID.x * 4u + 3u];
+            c00 += a0 * b0; c01 += a0 * b1; c02 += a0 * b2; c03 += a0 * b3;
+            c10 += a1 * b0; c11 += a1 * b1; c12 += a1 * b2; c13 += a1 * b3;
+            c20 += a2 * b0; c21 += a2 * b1; c22 += a2 * b2; c23 += a2 * b3;
+            c30 += a3 * b0; c31 += a3 * b1; c32 += a3 * b2; c33 += a3 * b3;
+        }
+        barrier();
+    }
+
+    uint r = row0 + gl_LocalInvocationID.y * 4u;
+    uint cc = col0 + gl_LocalInvocationID.x * 4u;
+    c[(r + 0u) * dims.n + cc + 0u] = c00; c[(r + 0u) * dims.n + cc + 1u] = c01;
+    c[(r + 0u) * dims.n + cc + 2u] = c02; c[(r + 0u) * dims.n + cc + 3u] = c03;
+    c[(r + 1u) * dims.n + cc + 0u] = c10; c[(r + 1u) * dims.n + cc + 1u] = c11;
+    c[(r + 1u) * dims.n + cc + 2u] = c12; c[(r + 1u) * dims.n + cc + 3u] = c13;
+    c[(r + 2u) * dims.n + cc + 0u] = c20; c[(r + 2u) * dims.n + cc + 1u] = c21;
+    c[(r + 2u) * dims.n + cc + 2u] = c22; c[(r + 2u) * dims.n + cc + 3u] = c23;
+    c[(r + 3u) * dims.n + cc + 0u] = c30; c[(r + 3u) * dims.n + cc + 1u] = c31;
+    c[(r + 3u) * dims.n + cc + 2u] = c32; c[(r + 3u) * dims.n + cc + 3u] = c33;
+}

@@ -1,0 +1,11 @@
+[package]
+name = "vk-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Standalone: not a member of the tpt-microdrama build or its license check.
+[workspace]
+
+[dependencies]
+ash = "0.38"
