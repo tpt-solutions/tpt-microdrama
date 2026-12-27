@@ -14,7 +14,7 @@ use crate::flux2_pipeline::gaussian_noise;
 use crate::frame::Frame;
 use crate::gpu::Gpu;
 use crate::wan_dit::{Dit, LATENT_CHANNELS};
-use crate::wan_sample::{self, DEFAULT_SHIFT};
+use crate::wan_sample::{self, Solver, DEFAULT_SHIFT};
 use crate::wan_t5;
 use crate::wan_vae::{Video, Vae};
 use crate::Error;
@@ -33,6 +33,7 @@ pub struct ClipOptions {
     pub guidance: f32,
     pub seed: u64,
     pub fps: u32,
+    pub solver: Solver,
 }
 
 impl ClipOptions {
@@ -71,7 +72,7 @@ pub fn generate(gpu: &Gpu, model_dir: &Path, opts: &ClipOptions, log: &mut dyn F
     let steps = opts.steps;
     let mut step = 0usize;
     let t1 = Instant::now();
-    let latent = wan_sample::sample(noise, steps, DEFAULT_SHIFT, |x, sigma| {
+    let latent = wan_sample::sample(noise, steps, DEFAULT_SHIFT, opts.solver, |x, sigma| {
         let t = sigma * 1000.0;
         let v_cond = dit.predict(gpu, x, (lf, lh, lw), t, &cond.states)?;
         let v_uncond = dit.predict(gpu, x, (lf, lh, lw), t, &uncond.states)?;

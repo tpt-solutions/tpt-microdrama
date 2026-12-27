@@ -188,21 +188,45 @@ fn coefficients(hh: f64, q: usize) -> (f64, f64, Vec<f64>) {
     (h_phi_1, b_h, b)
 }
 
+/// The update rule. UniPC is Wan's default; Euler is the plain first-order flow step, kept for
+/// comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Solver {
+    Euler,
+    UniPc,
+}
+
+impl Solver {
+    pub fn parse(name: &str) -> Option<Solver> {
+        match name {
+            "euler" => Some(Solver::Euler),
+            "unipc" => Some(Solver::UniPc),
+            _ => None,
+        }
+    }
+}
+
 /// Runs the whole schedule from `x` (initial noise). `predict(x, sigma)` returns the model's
 /// velocity for the current latents at that sigma; the caller passes `sigma * 1000` as the
 /// transformer timestep.
-pub fn sample<F>(x: Vec<f32>, num_steps: usize, shift: f32, mut predict: F) -> Result<Vec<f32>>
+pub fn sample<F>(x: Vec<f32>, num_steps: usize, shift: f32, solver: Solver, mut predict: F) -> Result<Vec<f32>>
 where
     F: FnMut(&[f32], f32) -> Result<Vec<f32>>,
 {
-    let mut solver = UniPc::new(num_steps, shift);
+    let mut unipc = UniPc::new(num_steps, shift);
     let sig = sigmas(num_steps, shift);
     let mut x: Vec<f64> = x.into_iter().map(f64::from).collect();
     for (i, &sigma) in sig.iter().take(num_steps).enumerate() {
         let xf: Vec<f32> = x.iter().map(|&v| v as f32).collect();
         let v = predict(&xf, sigma as f32)?;
         let v: Vec<f64> = v.into_iter().map(f64::from).collect();
-        x = solver.step(i, &x, &v);
+        x = match solver {
+            Solver::UniPc => unipc.step(i, &x, &v),
+            Solver::Euler => {
+                let dt = sig[i + 1] - sig[i];
+                x.iter().zip(&v).map(|(x, v)| x + dt * v).collect()
+            }
+        };
     }
     Ok(x.into_iter().map(|v| v as f32).collect())
 }
@@ -248,13 +272,13 @@ mod tests {
         let field = |x: &[f32], s: f32| -> Result<Vec<f32>> {
             Ok(x.iter().map(|&x| x * (0.5 + s) - 0.2 * s + 0.1 * (3.0 * x).sin()).collect())
         };
-        let out = sample(vec![0.3, -1.2, 0.8, 0.05], 6, 8.0, field).unwrap();
+        let out = sample(vec![0.3, -1.2, 0.8, 0.05], 6, 8.0, Solver::UniPc, field).unwrap();
         let want = [0.10492712f32, -0.07183027, 0.17050734, 0.08543361];
         for (g, w) in out.iter().zip(want) {
             assert!((g - w).abs() < 2e-4, "{out:?}");
         }
         // The same field over 50 steps, also from diffusers.
-        let out = sample(vec![0.3, -1.2, 0.8, 0.05], 50, 8.0, field).unwrap();
+        let out = sample(vec![0.3, -1.2, 0.8, 0.05], 50, 8.0, Solver::UniPc, field).unwrap();
         let want = [0.13213180f32, -0.32494730, 0.28951073, 0.06269871];
         for (g, w) in out.iter().zip(want) {
             assert!((g - w).abs() < 2e-4, "{out:?}");
