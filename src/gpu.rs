@@ -617,17 +617,18 @@ impl Ops {
 
     /// `C[rows, out] = A[rows, in] * W[out, in]^T`, where W is raw bf16 (see [`Gpu::upload_bytes`]).
     /// 3x3 convolution, stride 1 and padding 1, on pixel-major activations `x[h*w][cin]`,
-    /// with weights `[cout][cin][3][3]` (raw bf16) and f32 `bias[cout]`. Returns `None` when
-    /// the shape does not suit the tensor-core kernel (cin not a multiple of 16, cout not a
-    /// multiple of 64, or no cooperative matrices), and the caller uses its own path.
+    /// with weights repacked to `[cout][tap][cin]` (raw bf16, see `flux2_vae::repack_conv3x3`)
+    /// and f32 `bias[cout]`. Returns `None` when the shape does not suit the tensor-core
+    /// kernel (cin not a multiple of 64, cout not a multiple of 128, or no cooperative
+    /// matrices), and the caller uses its own path.
     pub fn conv3x3(&self, gpu: &Gpu, x: &Buf, (h, w): (usize, usize), (cin, cout): (usize, usize), (weights, bias): (&Buf, &Buf)) -> Result<Option<Buf>> {
         let Some(k) = &self.conv3x3_coopmat else { return Ok(None) };
-        if cin % 16 != 0 || cout % 64 != 0 {
+        if cin % 64 != 0 || cout % 128 != 0 {
             return Ok(None);
         }
         let y = gpu.alloc_f32(h * w * cout)?;
         let push = words(&[h as u32, w as u32, cin as u32, cout as u32]);
-        gpu.dispatch(k, &[x, weights, bias, &y], &push, [(cout / 64) as u32, (h * w).div_ceil(64) as u32, 1])?;
+        gpu.dispatch(k, &[x, weights, bias, &y], &push, [(cout / 128) as u32, (h * w).div_ceil(128) as u32, 1])?;
         Ok(Some(y))
     }
 
@@ -1112,13 +1113,14 @@ mod tests {
             eprintln!("skipped: no cooperative-matrix support on this device");
             return;
         }
-        let (h, w, cin, cout) = (13usize, 9usize, 32usize, 128usize);
+        let (h, w, cin, cout) = (13usize, 9usize, 64usize, 128usize);
         let x = values(h * w * cin, 51);
         let bf: Vec<f32> = values(cout * cin * 9, 52).iter().map(|v| f32::from_bits(v.to_bits() & 0xffff_0000)).collect();
-        let mut raw = Vec::with_capacity(bf.len() * 2);
+        let mut plain = Vec::with_capacity(bf.len() * 2);
         for v in &bf {
-            raw.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+            plain.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
         }
+        let raw = crate::flux2_vae::repack_conv3x3(&plain, cout, cin);
         let bias = values(cout, 53);
         let xb = g.upload_f32(&x).unwrap();
         let wb = g.upload_bytes(&raw).unwrap();

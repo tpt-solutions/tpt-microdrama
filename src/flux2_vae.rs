@@ -334,13 +334,32 @@ pub fn f32_values(h: &Header, name: &str) -> Result<Vec<f32>> {
         .collect())
 }
 
+/// Reorders a 3x3 convolution's raw bf16 weights from `[cout][cin][3][3]` to `[cout][tap][cin]`,
+/// so each output channel's K row (taps, then input channels) is contiguous, as in a GEMM.
+pub fn repack_conv3x3(raw: &[u8], cout: usize, cin: usize) -> Vec<u8> {
+    let mut out = vec![0u8; raw.len()];
+    for co in 0..cout {
+        for ci in 0..cin {
+            for tap in 0..9 {
+                let src = ((co * cin + ci) * 9 + tap) * 2;
+                let dst = (co * 9 * cin + tap * cin + ci) * 2;
+                out[dst..dst + 2].copy_from_slice(&raw[src..src + 2]);
+            }
+        }
+    }
+    out
+}
+
 fn load_conv(gpu: &Gpu, h: &Header, prefix: &str) -> Result<Conv> {
-    let (shape, raw) = bf16_raw(h, &format!("{prefix}.weight"))?;
+    let (shape, mut raw) = bf16_raw(h, &format!("{prefix}.weight"))?;
     let (cout, cin, k) = match shape.as_slice() {
         [o, i, k, _] => (*o, *i, *k),
         [o, i] => (*o, *i, 1),
         _ => return Err(Error::Model(format!("{prefix}.weight has shape {shape:?}, expected 2 or 4 dims"))),
     };
+    if k == 3 {
+        raw = repack_conv3x3(&raw, cout, cin);
+    }
     Ok(Conv {
         w: gpu.upload_bytes(&raw)?,
         b: gpu.upload_f32(&f32_values(h, &format!("{prefix}.bias"))?)?,
