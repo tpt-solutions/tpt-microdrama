@@ -202,7 +202,9 @@ impl Rope {
 fn time_embedding(c: &Ctx, cfg: &TransformerConfig, t: f32) -> Result<Vec<f32>> {
     let chan = cfg.timestep_guidance_channels;
     let half = chan / 2;
-    let t = t * 1000.0;
+    // diffusers computes `timestep.to(bf16) * 1000` in bf16, so the product is rounded to
+    // bf16 (0.9570 * 1000 = 957 becomes 956 or 960). The embedding depends on it.
+    let t = crate::flux2_pipeline::round_bf16(crate::flux2_pipeline::round_bf16(t) * 1000.0);
     let mut v = vec![0f32; chan];
     for i in 0..half {
         let e = -(10000f32).ln() * i as f32 / half as f32;

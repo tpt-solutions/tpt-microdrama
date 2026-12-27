@@ -3,6 +3,8 @@
 // Stride 1, padding K/2, K in {1, 3} (a 1x1 convolution is a linear layer per pixel).
 // Weights are raw bf16 [Cout][Cin][K][K] (two values per word, low half first);
 // bias is f32 [Cout]. One thread per output element; out-of-image taps are skipped.
+// Pixels run along x and output channels along y: a full-size frame has more pixels than
+// the 65535 workgroups a dispatch may use in y.
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(std430, binding = 0) readonly buffer BufX { float x[]; };
 layout(std430, binding = 1) readonly buffer BufW { uint w[]; };
@@ -17,8 +19,8 @@ float wt(uint e) {
 }
 
 void main() {
-    uint co = gl_GlobalInvocationID.x;
-    uint px = gl_GlobalInvocationID.y;
+    uint px = gl_GlobalInvocationID.x;
+    uint co = gl_GlobalInvocationID.y;
     if (co >= p.Cout || px >= p.H * p.W) {
         return;
     }

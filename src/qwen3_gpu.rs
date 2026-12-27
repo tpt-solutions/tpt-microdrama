@@ -59,6 +59,7 @@ pub fn hidden_states(
     cfg: &Config,
     tokens: &[u32],
     layers: &[usize],
+    valid: usize,
 ) -> Result<Vec<Vec<f32>>> {
     let max_layer = layers.iter().copied().max().unwrap_or(0);
     // Blocks that run: layers 0..max_layer. The block at max_layer would only
@@ -75,12 +76,13 @@ pub fn hidden_states(
                 }
             }
         });
-        let result = run(gpu, ops, weights, cfg, tokens, layers, &rx);
+        let result = run(gpu, ops, weights, cfg, tokens, layers, valid, &rx);
         drop(rx);
         result
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     gpu: &Gpu,
     ops: &Ops,
@@ -88,6 +90,7 @@ fn run(
     cfg: &Config,
     tokens: &[u32],
     layers: &[usize],
+    valid: usize,
     feed: &Receiver<Fed>,
 ) -> Result<Vec<Vec<f32>>> {
     let h = cfg.hidden_size;
@@ -116,7 +119,7 @@ fn run(
             }
         }
         if l < blocks {
-            x = block(gpu, ops, weights, feed, cfg, l, x, seq)?;
+            x = block(gpu, ops, weights, feed, cfg, l, x, seq, valid)?;
         }
     }
     gpu.free(x);
@@ -136,6 +139,7 @@ fn block(
     l: usize,
     x: Buf,
     seq: usize,
+    valid: usize,
 ) -> Result<Buf> {
     let h = c.hidden_size;
     let hd = c.head_dim;
@@ -173,7 +177,7 @@ fn block(
     ops.rope(gpu, &q_normed, seq, nh, hd, c.rope_theta)?;
     ops.rope(gpu, &k_normed, seq, nkv, hd, c.rope_theta)?;
 
-    let attn = ops.attention(gpu, &q_normed, &k_normed, &v, (seq, nh, nkv, hd), true)?;
+    let attn = ops.attention_valid(gpu, &q_normed, &k_normed, &v, (seq, nh, nkv, hd), true, valid)?;
     gpu.free(q_normed);
     gpu.free(k_normed);
     gpu.free(v);
@@ -211,7 +215,7 @@ fn block(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::qwen3::{courier_reference, stack_layers};
+    use crate::qwen3::stack_layers;
     use std::path::PathBuf;
 
     /// Full GPU forward against diffusers' reference. Needs the GPU, the
@@ -239,23 +243,44 @@ mod tests {
         let ops = Ops::new(&gpu).unwrap();
         let cfg = Config::read(&enc).unwrap();
         let weights = Weights::open(&enc).unwrap();
-        let (tokens, reference_embeds) = courier_reference(&reference).unwrap();
-        let seq = tokens.len();
+        // All 512 positions, as diffusers returns them: the tail is padding, which the
+        // attention must skip (only the first `valid` keys are real).
+        let rh = crate::safetensors::Header::read(&reference).unwrap();
+        let ids: Vec<u32> = {
+            let t = rh.get("input_ids").unwrap();
+            rh.read_bytes(t).unwrap().chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap()) as u32).collect()
+        };
+        let valid = {
+            let t = rh.get("attention_mask").unwrap();
+            rh.read_bytes(t).unwrap().chunks_exact(8).filter(|c| c[0] == 1).count()
+        };
+        let reference_embeds: Vec<f32> = {
+            let t = rh.get("prompt_embeds").unwrap();
+            rh.read_bytes(t).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+        };
+        let seq = ids.len();
+        let width = 3 * cfg.hidden_size;
 
         let t0 = std::time::Instant::now();
         let layers = [9usize, 18, 27];
-        let states = hidden_states(&gpu, &ops, &weights, &cfg, &tokens, &layers).unwrap();
+        let states = hidden_states(&gpu, &ops, &weights, &cfg, &ids, &layers, valid).unwrap();
         let ours = stack_layers(&states, seq, cfg.hidden_size);
         eprintln!("gpu forward: {:.1} s on {}", t0.elapsed().as_secs_f64(), gpu.device_name);
 
-        let mut err2 = 0f64;
-        let mut ref2 = 0f64;
-        for (a, b) in ours.iter().zip(&reference_embeds) {
-            err2 += f64::from(a - b).powi(2);
-            ref2 += f64::from(*b).powi(2);
-        }
-        let rel = (err2 / ref2).sqrt();
-        eprintln!("gpu qwen3 vs diffusers: relative RMS {rel:.5}");
-        assert!(rel < 0.02, "relative RMS error {rel}");
+        let rel_over = |range: std::ops::Range<usize>| {
+            let (mut err2, mut ref2) = (0f64, 0f64);
+            for i in range {
+                err2 += f64::from(ours[i] - reference_embeds[i]).powi(2);
+                ref2 += f64::from(reference_embeds[i]).powi(2);
+            }
+            (err2 / ref2).sqrt()
+        };
+        let real = rel_over(0..valid * width);
+        let padded = rel_over(valid * width..seq * width);
+        eprintln!("gpu qwen3 vs diffusers: relative RMS {real:.5} over {valid} real tokens, {padded:.5} over padding");
+        assert!(real < 0.02, "relative RMS error over real tokens {real}");
+        // Padding rows are about 40x smaller than real rows. diffusers run against itself
+        // (the stored reference against a second pipeline run) differs by about 0.15 there.
+        assert!(padded < 0.2, "relative RMS error over padding {padded}");
     }
 }

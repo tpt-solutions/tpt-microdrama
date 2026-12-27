@@ -21,6 +21,8 @@ const RMSNORM: &[u8] = include_bytes!("../shaders/rmsnorm.spv");
 const ROPE: &[u8] = include_bytes!("../shaders/rope.spv");
 const BMM: &[u8] = include_bytes!("../shaders/bmm.spv");
 const SOFTMAX_ROWS: &[u8] = include_bytes!("../shaders/softmax_rows.spv");
+/// Attention score floats per chunk of query rows (1 << 27 floats = 512 MB).
+const ATTN_SCORE_FLOATS: usize = 1 << 27;
 const SILU_MUL: &[u8] = include_bytes!("../shaders/silu_mul.spv");
 const ADD: &[u8] = include_bytes!("../shaders/add.spv");
 const LN_MODULATE: &[u8] = include_bytes!("../shaders/ln_modulate.spv");
@@ -63,6 +65,9 @@ pub struct Gpu {
     pub device_name: String,
     /// True when the tensor-core GEMM can run here (see `cooperative_matrix_supported`).
     pub coopmat: bool,
+    /// Bytes held by live buffers, and the most ever held at once.
+    live_bytes: std::sync::atomic::AtomicU64,
+    peak_bytes: std::sync::atomic::AtomicU64,
 }
 
 impl Gpu {
@@ -164,6 +169,8 @@ impl Gpu {
                 desc_pool,
                 device_name,
                 coopmat: coop,
+                live_bytes: Default::default(),
+                peak_bytes: Default::default(),
             })
         }
     }
@@ -202,16 +209,26 @@ impl Gpu {
             self.device
                 .bind_buffer_memory(buffer, memory, 0)
                 .map_err(|e| vk_err("bind_buffer_memory", e))?;
+            let live = self.live_bytes.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed) + bytes;
+            self.peak_bytes.fetch_max(live, std::sync::atomic::Ordering::Relaxed);
             Ok(Buf { buffer, memory, bytes })
         }
     }
 
     /// Releases a buffer. Call once per buffer.
     pub fn free(&self, buf: Buf) {
+        self.live_bytes.fetch_sub(buf.bytes, std::sync::atomic::Ordering::Relaxed);
         unsafe {
             self.device.destroy_buffer(buf.buffer, None);
             self.device.free_memory(buf.memory, None);
         }
+    }
+
+    /// Device buffer bytes live now, and the high-water mark since the device opened.
+    /// Counts the buffers this crate allocates, not driver overhead.
+    pub fn device_bytes(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.live_bytes.load(Relaxed), self.peak_bytes.load(Relaxed))
     }
 
     /// Copies one buffer to another on the GPU.
@@ -378,6 +395,12 @@ impl Gpu {
     /// Runs `kernel` over `groups` workgroups with the given storage buffers
     /// (in binding order) and push constants, and waits for it to finish.
     pub fn dispatch(&self, kernel: &Kernel, bufs: &[&Buf], push: &[u8], groups: [u32; 3]) -> Result<()> {
+        // Vulkan guarantees only 65535 workgroups in y and z. Put large counts in x instead.
+        if groups[1] > 65535 || groups[2] > 65535 {
+            return Err(crate::error::Error::Model(format!(
+                "dispatch of {groups:?} workgroups exceeds the 65535 limit in y or z"
+            )));
+        }
         assert_eq!(bufs.len() as u32, kernel.bindings, "buffer count does not match the kernel");
         unsafe {
             let set = self
@@ -485,7 +508,9 @@ fn words(xs: &[u32]) -> Vec<u8> {
 }
 
 /// Push constants for `bmm.comp`: `(M, N, K)`, then the `(batch, row, k)` strides of A,
-/// `(batch, k, col)` of B, `(batch, row, col)` of C, the B batch divisor, and the scale.
+/// `(batch, k, col)` of B, `(batch, row, col)` of C, the B batch divisor, the scale, and
+/// the element offsets into A and C (used to run a chunk of query rows).
+#[allow(clippy::too_many_arguments)]
 fn bmm_push(
     (m, n, k): (usize, usize, usize),
     a: (usize, usize, usize),
@@ -493,6 +518,8 @@ fn bmm_push(
     c: (usize, usize, usize),
     zdiv_b: usize,
     scale: f32,
+    a_off: usize,
+    c_off: usize,
 ) -> Vec<u8> {
     let mut push = words(&[
         m as u32, n as u32, k as u32,
@@ -502,6 +529,7 @@ fn bmm_push(
         zdiv_b as u32,
     ]);
     push.extend_from_slice(&scale.to_le_bytes());
+    push.extend_from_slice(&words(&[a_off as u32, c_off as u32]));
     push
 }
 
@@ -517,8 +545,8 @@ impl Ops {
             gemm_coopmat: if gpu.coopmat { Some(gpu.kernel(GEMM_COOPMAT, 3, 12)?) } else { None },
             rmsnorm: gpu.kernel(RMSNORM, 3, 8)?,
             rope: gpu.kernel(ROPE, 1, 16)?,
-            bmm: gpu.kernel(BMM, 3, 56)?,
-            softmax_rows: gpu.kernel(SOFTMAX_ROWS, 1, 12)?,
+            bmm: gpu.kernel(BMM, 3, 64)?,
+            softmax_rows: gpu.kernel(SOFTMAX_ROWS, 1, 20)?,
             silu_mul: gpu.kernel(SILU_MUL, 2, 4)?,
             add: gpu.kernel(ADD, 2, 4)?,
             ln_modulate: gpu.kernel(LN_MODULATE, 4, 8)?,
@@ -607,39 +635,85 @@ impl Ops {
         dims: (usize, usize, usize, usize),
         causal: bool,
     ) -> Result<Buf> {
+        let (seq, _, _, _) = dims;
+        self.attention_valid(gpu, q, k, v, dims, causal, seq)
+    }
+
+    /// [`Ops::attention`] where only the first `valid` keys are real. With `causal`, query `i`
+    /// sees keys `0..min(i+1, valid)`, so padding at the end of a sequence is never attended to.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_valid(
+        &self,
+        gpu: &Gpu,
+        q: &Buf,
+        k: &Buf,
+        v: &Buf,
+        dims: (usize, usize, usize, usize),
+        causal: bool,
+        valid: usize,
+    ) -> Result<Buf> {
+        self.attention_chunked(gpu, q, k, v, dims, causal, valid, ATTN_SCORE_FLOATS)
+    }
+
+    /// [`Ops::attention`] with the score matrix kept to `score_floats` floats per chunk of
+    /// query rows. Chunks change only how much memory is live, not the result.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_chunked(
+        &self,
+        gpu: &Gpu,
+        q: &Buf,
+        k: &Buf,
+        v: &Buf,
+        dims: (usize, usize, usize, usize),
+        causal: bool,
+        valid: usize,
+        score_floats: usize,
+    ) -> Result<Buf> {
         let (seq, nh, nkv, hd) = dims;
         if nkv == 0 || nh % nkv != 0 {
             return Err(crate::error::Error::Model(format!("{nh} query heads do not group over {nkv} kv heads")));
         }
         let group = nh / nkv;
         let scale = 1.0 / (hd as f32).sqrt();
-        // Scores S[h, i, j] = scale * q_i . k_j for each head, read straight from [seq, heads, hd].
-        let scores = gpu.alloc_f32(nh * seq * seq)?;
-        gpu.dispatch(
-            &self.bmm,
-            &[q, k, &scores],
-            &bmm_push(
-                (seq, seq, hd),
-                (hd, nh * hd, 1),
-                (hd, 1, nkv * hd),
-                (seq * seq, seq, 1),
-                group,
-                scale,
-            ),
-            [groups_for(seq, 16), groups_for(seq, 16), nh as u32],
-        )?;
-        let mut sm = (seq as u32).to_le_bytes().to_vec();
-        sm.extend_from_slice(&(seq as u32).to_le_bytes());
-        sm.extend_from_slice(&words(&[causal as u32]));
-        gpu.dispatch(&self.softmax_rows, &[&scores], &sm, [(nh * seq) as u32, 1, 1])?;
-        // Out[i, h, d] = sum_j P[h, i, j] v_j,h,d, written in the [seq, heads, hd] layout.
+        // Query rows per chunk: the score matrix for a chunk is nh * chunk * seq floats.
+        // Short sequences use one chunk.
+        let chunk = (score_floats / (nh * seq).max(1)).clamp(1, seq.max(1));
         let out = gpu.alloc_f32(seq * nh * hd)?;
-        gpu.dispatch(
-            &self.bmm,
-            &[&scores, v, &out],
-            &bmm_push((seq, hd, seq), (seq * seq, seq, 1), (hd, nkv * hd, 1), (hd, nh * hd, 1), group, 1.0),
-            [groups_for(hd, 16), groups_for(seq, 16), nh as u32],
-        )?;
+        let scores = gpu.alloc_f32(nh * chunk * seq)?;
+        let mut i0 = 0;
+        while i0 < seq {
+            let qc = chunk.min(seq - i0);
+            // S[h, i, j] = scale * q_i . k_j for queries i0..i0+qc, read from [seq, heads, hd].
+            gpu.dispatch(
+                &self.bmm,
+                &[q, k, &scores],
+                &bmm_push(
+                    (qc, seq, hd),
+                    (hd, nh * hd, 1),
+                    (hd, 1, nkv * hd),
+                    (qc * seq, seq, 1),
+                    group,
+                    scale,
+                    i0 * nh * hd,
+                    0,
+                ),
+                [groups_for(seq, 16), groups_for(qc, 16), nh as u32],
+            )?;
+            gpu.dispatch(
+                &self.softmax_rows,
+                &[&scores],
+                &words(&[seq as u32, qc as u32, causal as u32, i0 as u32, valid as u32]),
+                [(nh * qc) as u32, 1, 1],
+            )?;
+            // Out[i, h, d] = sum_j P[h, i, j] v_j,h,d, written at rows i0.. of [seq, heads, hd].
+            gpu.dispatch(
+                &self.bmm,
+                &[&scores, v, &out],
+                &bmm_push((qc, hd, seq), (qc * seq, seq, 1), (hd, nkv * hd, 1), (hd, nh * hd, 1), group, 1.0, 0, i0 * nh * hd),
+                [groups_for(hd, 16), groups_for(qc, 16), nh as u32],
+            )?;
+            i0 += qc;
+        }
         gpu.free(scores);
         Ok(out)
     }
@@ -897,6 +971,27 @@ mod tests {
         let got = g.download_f32(&ob, seq * nh * hd).unwrap();
         let want = qwen3::causal_attention(&q, &k, &v, seq, nh, nkv, hd);
         assert_close("attention", &got, &want);
+    }
+
+    /// Query-chunked attention gives the same result as one chunk, for both masks. The chunk
+    /// size of two rows forces several chunks and an uneven last one (11 = 2*5 + 1).
+    #[test]
+    fn attention_chunks_match_single_chunk() {
+        let Some((g, ops)) = open() else { return };
+        let (seq, nh, nkv, hd) = (11, 6, 3, 8);
+        let qb = g.upload_f32(&values(seq * nh * hd, 31)).unwrap();
+        let kb = g.upload_f32(&values(seq * nkv * hd, 32)).unwrap();
+        let vb = g.upload_f32(&values(seq * nkv * hd, 33)).unwrap();
+        for causal in [false, true] {
+            let whole = ops.attention(&g, &qb, &kb, &vb, (seq, nh, nkv, hd), causal).unwrap();
+            let chunked = ops
+                .attention_chunked(&g, &qb, &kb, &vb, (seq, nh, nkv, hd), causal, seq, 2 * nh * seq)
+                .unwrap();
+            let a = g.download_f32(&whole, seq * nh * hd).unwrap();
+            let b = g.download_f32(&chunked, seq * nh * hd).unwrap();
+            let max = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            assert!(max < 1e-6, "causal={causal}: chunked differs by {max}");
+        }
     }
 
     /// Full (non-causal) attention, as FLUX uses it, against a direct CPU computation.

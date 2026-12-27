@@ -1,18 +1,19 @@
 #version 450
 // Row softmax in place over `n` columns, one workgroup per row. Rows are laid out as
-// [batch, seq] with `seq` rows per batch. If causal, row i (its index within the batch)
-// may only see columns 0..=i; the rest are masked to zero weight.
+// [batch, seq] with `seq` rows per batch. Row r of a batch is query i0 + r, where i0 is
+// the first query of this chunk. If causal, query i may only see columns 0..min(i+1, valid);
+// the rest are masked to zero weight. `valid` is the number of real keys (the rest are padding).
 layout(local_size_x = 128) in;
 layout(std430, binding = 0) buffer BufS { float s[]; };
-layout(push_constant) uniform P { uint n; uint seq; uint causal; } p;
+layout(push_constant) uniform P { uint n; uint seq; uint causal; uint i0; uint valid; } p;
 
 shared float partial[128];
 
 void main() {
     uint row = gl_WorkGroupID.x;
     uint t = gl_LocalInvocationID.x;
-    uint i = row % p.seq;
-    uint limit = p.causal != 0u ? i + 1u : p.n;
+    uint i = row % p.seq + p.i0;
+    uint limit = p.causal != 0u ? min(i + 1u, p.valid) : p.n;
     uint base = row * p.n;
 
     float mx = -3.4e38;

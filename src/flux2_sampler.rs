@@ -52,17 +52,31 @@ pub fn euler_step(x: &mut [f32], v: &[f32], sigma: f32, sigma_next: f32) {
     }
 }
 
-/// Runs the whole schedule. `predict(x, sigma)` returns the model's velocity for
-/// the current latents at that sigma. The model is given `sigma` as its timestep,
+/// Runs the whole schedule. `round` is applied to the latents as they are stored: once to
+/// the initial noise and after every step (diffusers keeps them in bf16, so pass
+/// `round_bf16`; pass `|v| v` to keep f32). `predict(x, sigma)` returns the model's velocity
+/// for the current latents at that sigma. The model is given `sigma` as its timestep,
 /// which is how the pipeline calls it (`timestep / 1000`).
-pub fn sample<F>(mut x: Vec<f32>, num_steps: usize, image_seq_len: usize, mut predict: F) -> Result<Vec<f32>>
+pub fn sample<F>(
+    mut x: Vec<f32>,
+    num_steps: usize,
+    image_seq_len: usize,
+    round: fn(f32) -> f32,
+    mut predict: F,
+) -> Result<Vec<f32>>
 where
     F: FnMut(&[f32], f32) -> Result<Vec<f32>>,
 {
     let sig = sigmas(num_steps, image_seq_len);
+    for v in x.iter_mut() {
+        *v = round(*v);
+    }
     for i in 0..num_steps {
         let v = predict(&x, sig[i])?;
         euler_step(&mut x, &v, sig[i], sig[i + 1]);
+        for val in x.iter_mut() {
+            *val = round(*val);
+        }
     }
     Ok(x)
 }
@@ -97,7 +111,7 @@ mod tests {
     #[test]
     fn euler_step_moves_toward_the_next_sigma() {
         // With a constant velocity v, x ends at x0 + (0 - 1) * v after the whole schedule.
-        let out = sample(vec![2.0, -1.0], 4, 256, |_, _| Ok(vec![0.5, 0.5])).unwrap();
+        let out = sample(vec![2.0, -1.0], 4, 256, |v| v, |_, _| Ok(vec![0.5, 0.5])).unwrap();
         assert!((out[0] - 1.5).abs() < 1e-5, "{out:?}");
         assert!((out[1] + 1.5).abs() < 1e-5, "{out:?}");
     }

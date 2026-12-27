@@ -1,8 +1,9 @@
 #version 450
 // Batched tiled GEMM with explicit strides, one batch per workgroup z.
-//   C[z][i][j] = scale * sum_k A[z][i][k] * B[z / zdiv][k][j]
-// Element addresses are z*s + i*s_i + k*s_k for A, and (z/zdiv)*s + k*s_k + j*s_j for B.
-// Strides let one kernel do QK^T and PV on the [seq, heads, hd] layout without copies.
+//   C[z][i][j] = scale * sum_k A[a_off + z][i][k] * B[z / zdiv][k][j], written at c_off + ...
+// Element addresses are a_off + z*s + i*s_i + k*s_k for A, (z/zdiv)*s + k*s_k + j*s_j for B,
+// and c_off + z*s + i*s_i + j*s_j for C. Strides and offsets let one kernel do QK^T and PV on
+// the [seq, heads, hd] layout without copies, and do them for a chunk of query rows.
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(std430, binding = 0) readonly buffer BufA { float a[]; };
 layout(std430, binding = 1) readonly buffer BufB { float b[]; };
@@ -14,6 +15,7 @@ layout(push_constant) uniform P {
     uint c_z; uint c_i; uint c_j;
     uint zdiv_b;
     float scale;
+    uint a_off; uint c_off;
 } p;
 
 shared float As[16][16];
@@ -29,7 +31,7 @@ void main() {
     float acc = 0.0;
     for (uint t = 0u; t < p.K; t += 16u) {
         uint ak = t + lc;
-        As[lr][lc] = (row < p.M && ak < p.K) ? a[z * p.a_z + row * p.a_i + ak * p.a_k] : 0.0;
+        As[lr][lc] = (row < p.M && ak < p.K) ? a[p.a_off + z * p.a_z + row * p.a_i + ak * p.a_k] : 0.0;
         uint bk = t + lr;
         Bs[lr][lc] = (col < p.N && bk < p.K) ? b[zb * p.b_z + bk * p.b_k + col * p.b_j] : 0.0;
         barrier();
@@ -39,6 +41,6 @@ void main() {
         barrier();
     }
     if (row < p.M && col < p.N) {
-        c[z * p.c_z + row * p.c_i + col * p.c_j] = acc * p.scale;
+        c[p.c_off + z * p.c_z + row * p.c_i + col * p.c_j] = acc * p.scale;
     }
 }

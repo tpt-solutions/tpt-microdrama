@@ -179,7 +179,7 @@ impl Decoder {
     fn conv(&self, gpu: &Gpu, x: &Buf, (h, w): (usize, usize), c: &Conv) -> Result<Buf> {
         let y = gpu.alloc_f32(h * w * c.cout)?;
         let push = push_u32(&[h, w, c.cin, c.cout, c.k]);
-        gpu.dispatch(&self.conv, &[x, &c.w, &c.b, &y], &push, [groups(c.cout, 16), groups(h * w, 16), 1])?;
+        gpu.dispatch(&self.conv, &[x, &c.w, &c.b, &y], &push, [groups(h * w, 16), groups(c.cout, 16), 1])?;
         Ok(y)
     }
 
@@ -269,8 +269,8 @@ impl Decoder {
 /// input `[32][2*grid][2*grid]` (CHW). Matches the pipeline before `vae.decode`:
 /// denormalise with the batch-norm running statistics, then unpatchify, where
 /// `out[c][2h+i][2w+j] = in[4c + 2i + j][h][w]`.
-pub fn latents_from_packed(packed: &[f32], grid: usize, bn_mean: &[f32], bn_var: &[f32]) -> Vec<f32> {
-    let n = grid * grid;
+pub fn latents_from_packed(packed: &[f32], gh: usize, gw: usize, bn_mean: &[f32], bn_var: &[f32]) -> Vec<f32> {
+    let n = gh * gw;
     let mut chw = vec![0f32; PACKED_CHANNELS * n];
     for p in 0..n {
         for c in 0..PACKED_CHANNELS {
@@ -278,15 +278,14 @@ pub fn latents_from_packed(packed: &[f32], grid: usize, bn_mean: &[f32], bn_var:
             chw[c * n + p] = packed[p * PACKED_CHANNELS + c] * std + bn_mean[c];
         }
     }
-    let g2 = 2 * grid;
-    let mut out = vec![0f32; LATENT_CHANNELS * g2 * g2];
+    let (oh, ow) = (2 * gh, 2 * gw);
+    let mut out = vec![0f32; LATENT_CHANNELS * oh * ow];
     for c in 0..LATENT_CHANNELS {
         for i in 0..2 {
             for j in 0..2 {
-                for h in 0..grid {
-                    for w in 0..grid {
-                        out[c * g2 * g2 + (h * 2 + i) * g2 + (w * 2 + j)] =
-                            chw[(c * 4 + i * 2 + j) * n + h * grid + w];
+                for h in 0..gh {
+                    for w in 0..gw {
+                        out[c * oh * ow + (h * 2 + i) * ow + (w * 2 + j)] = chw[(c * 4 + i * 2 + j) * n + h * gw + w];
                     }
                 }
             }
@@ -442,7 +441,7 @@ mod tests {
         let packed = read_f32(&tref, "output");
         let mean = f32_values(&vae, "bn.running_mean").unwrap();
         let var = f32_values(&vae, "bn.running_var").unwrap();
-        let got = latents_from_packed(&packed, 16, &mean, &var);
+        let got = latents_from_packed(&packed, 16, 16, &mean, &var);
         let want = read_f32(&vref, "latents");
         let max = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).fold(0f32, f32::max);
         println!("latents max abs diff {max:e}");
@@ -469,5 +468,28 @@ mod tests {
         dec.destroy(&gpu);
         assert_eq!(got.len(), want.len());
         assert!(err < 1e-3, "relative RMS error {err}");
+    }
+
+    /// Timing and memory of one full-frame decode at 1088x1920 (latent 136x240), with random
+    /// latents. `cargo test --release flux2_vae -- --ignored --nocapture full_frame`
+    #[test]
+    #[ignore]
+    fn full_frame_decode_timing() {
+        let root = model_root();
+        let vae = Header::read(&root.join("vae").join("diffusion_pytorch_model.safetensors")).unwrap();
+        let (h, w) = (136, 240);
+        let latents: Vec<f32> = crate::flux2_pipeline::gaussian_noise(3, LATENT_CHANNELS * h * w);
+        let gpu = Gpu::open().unwrap();
+        let dec = Decoder::load(&gpu, &vae).unwrap();
+        let t0 = std::time::Instant::now();
+        let img = dec.decode(&gpu, &latents, h, w).unwrap();
+        let (_, peak) = gpu.device_bytes();
+        println!(
+            "full-frame decode 1088x1920: {:.1} s, {} values, peak device memory {:.2} GiB",
+            t0.elapsed().as_secs_f64(),
+            img.len(),
+            peak as f64 / (1u64 << 30) as f64
+        );
+        dec.destroy(&gpu);
     }
 }
