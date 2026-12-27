@@ -4,6 +4,34 @@ Source of truth: [spec.txt](spec.txt). Tick items as they finish.
 
 Legend: `[x]` done and checked, `[~]` partly done (the note says what is missing), `[ ]` not started.
 
+## Product direction (updated 2026-12-28)
+
+The product makes **microdrama videos** for YouTube and other video platforms, optimised for an 8 GB card (RTX 3050). The still-image FLUX.2 slice is one stage of that, not the product. The video stages are not built yet.
+
+- [ ] **Choose the video model (your decision).** Candidates checked on 2026-12-28:
+  - **Wan2.1 T2V 1.3B**: Apache-2.0. Third-party sources put it near 8.2 GB VRAM with the text encoder offloaded to the CPU, so it is at the edge of 8 GB and needs offloading. Native output is 480p, so a vertical 1080x1920 frame needs the upscaler below. Sources: https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B and https://replicate.com/wan-video/wan-2.1-1.3b
+  - **CogVideoX-2B**: Apache-2.0 (the 5B model is under its own licence). Smaller and older; lower quality. Source: https://huggingface.co/THUDM/CogVideoX-2b
+  - **LTX-Video**: licence is the LTXV Open Weights Licence, not Apache. LTX-2.5 needs 32 GB or more, and its revenue-threshold terms need checking. Not suitable for 8 GB. Source: https://huggingface.co/Lightricks/LTX-Video
+- [ ] Video pipeline stages (after the model is chosen): frame generation loop, character consistency, shot and scene scripts from YAML, upscale to 1080x1920, AV1 export through `tpt-kinetix-av1`, and an end-to-end CLI.
+- [ ] The VRAM figures above are from secondary sources. Measure on the RTX 3050 before relying on them.
+
+## Wan2.1 T2V 1.3B pipeline (started 2026-12-28)
+
+Weights: `models/wan2.1-t2v-1.3b` (git-ignored, on C:\tpt-models, 17 GB). Apache-2.0 per the model card (`LICENSE.txt`).
+- Transformer: `diffusion_pytorch_model.safetensors`, 825 tensors, 1.42 B parameters, all f32 (5.7 GB). Plan: keep bf16 on the GPU (about 2.8 GB), streamed per stage as the FLUX pipeline does.
+- Text encoder: `models_t5_umt5-xxl-enc-bf16.pth`, umT5-XXL encoder, 24 blocks, d_model 4096, bf16 (11.4 GB). It is a PyTorch pickle, which the Rust product cannot read directly. **Needs a one-time conversion to safetensors (Python; see the decision below).**
+- VAE: `Wan2.1_VAE.pth`, 0.5 GB, also a pickle. Same conversion.
+- Architecture (from `config.json` and the tensor names): dim 1536, 12 heads of 128, 30 blocks, FFN 8960, text_dim 4096, text_len 512, in_dim 16, freq_dim 256.
+
+Phases (each verified against a reference before the next):
+- [ ] **Decision (you):** allow a one-time Python conversion of the two `.pth` pickles to safetensors, under `tools/refgen`. It is a build-time step, not a runtime dependency, but it is outside "test references only". Alternative: write a small pickle reader in Rust.
+- [ ] umT5 encoder on the GPU (streamed per block), checked against a PyTorch reference.
+- [ ] Wan DiT forward pass: 3D patch embedding, RoPE over frames, height and width, self-attention with RMS q/k norm, cross-attention to the text, adaLN modulation. Use the fused attention kernel (head dimension 128 fits). Check against a PyTorch reference.
+- [ ] Flow-match sampler (flow shift, UniPC or Euler), checked against the reference scheduler.
+- [ ] Wan VAE decoder (causal 3D convolutions, temporal upsampling), checked against the reference.
+- [ ] AV1 export of the frames with `tpt-kinetix-av1`, then a CLI that takes a prompt and writes an MP4.
+- [ ] Resolution for mobile and tablet first: vertical 9:16 frames at smaller sizes (for example 368x640 for phones, 720x1280 for tablets), with the 1088x1920 still path kept for stills only. Measure the VRAM and time per clip at each size.
+
 ## Decisions (locked)
 
 - [x] License: dual `MIT OR Apache-2.0`, copyright holder "TPT Solutions"
