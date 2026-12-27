@@ -15,6 +15,8 @@ pub mod error;
 pub mod export;
 pub mod flux2;
 pub mod flux2_gpu;
+pub mod flux2_sampler;
+pub mod flux2_vae;
 pub mod gpu;
 pub mod frame;
 pub mod mixer;

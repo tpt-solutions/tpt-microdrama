@@ -1,0 +1,46 @@
+#version 450
+// Direct convolution on pixel-major activations: x[H*W, Cin] -> y[H*W, Cout].
+// Stride 1, padding K/2, K in {1, 3} (a 1x1 convolution is a linear layer per pixel).
+// Weights are raw bf16 [Cout][Cin][K][K] (two values per word, low half first);
+// bias is f32 [Cout]. One thread per output element; out-of-image taps are skipped.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 0) readonly buffer BufX { float x[]; };
+layout(std430, binding = 1) readonly buffer BufW { uint w[]; };
+layout(std430, binding = 2) readonly buffer BufB { float bias[]; };
+layout(std430, binding = 3) writeonly buffer BufY { float y[]; };
+layout(push_constant) uniform P { uint H; uint W; uint Cin; uint Cout; uint K; } p;
+
+float wt(uint e) {
+    uint word = w[e >> 1u];
+    uint bits = (e & 1u) == 0u ? (word & 0xffffu) : (word >> 16u);
+    return uintBitsToFloat(bits << 16u);
+}
+
+void main() {
+    uint co = gl_GlobalInvocationID.x;
+    uint px = gl_GlobalInvocationID.y;
+    if (co >= p.Cout || px >= p.H * p.W) {
+        return;
+    }
+    int oy = int(px / p.W);
+    int ox = int(px % p.W);
+    int pad = int(p.K) / 2;
+    float acc = bias[co];
+    for (uint ky = 0u; ky < p.K; ky++) {
+        int iy = oy + int(ky) - pad;
+        if (iy < 0 || iy >= int(p.H)) {
+            continue;
+        }
+        for (uint kx = 0u; kx < p.K; kx++) {
+            int ix = ox + int(kx) - pad;
+            if (ix < 0 || ix >= int(p.W)) {
+                continue;
+            }
+            uint base = (uint(iy) * p.W + uint(ix)) * p.Cin;
+            for (uint ci = 0u; ci < p.Cin; ci++) {
+                acc += x[base + ci] * wt(((co * p.Cin + ci) * p.K + ky) * p.K + kx);
+            }
+        }
+    }
+    y[px * p.Cout + co] = acc;
+}

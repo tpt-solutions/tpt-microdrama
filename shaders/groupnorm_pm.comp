@@ -1,0 +1,60 @@
+#version 450
+// GroupNorm on pixel-major x[N, C], optional SiLU after the affine. One workgroup per
+// group (dispatch G groups). Mean and variance are two passes over the group's values
+// (the second pass centres first), so the result does not depend on a sum of squares.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer BufX { float x[]; };
+layout(std430, binding = 1) readonly buffer BufG { float gamma[]; };
+layout(std430, binding = 2) readonly buffer BufB { float beta[]; };
+layout(std430, binding = 3) writeonly buffer BufY { float y[]; };
+layout(push_constant) uniform P { uint N; uint C; uint G; float eps; uint silu; } p;
+
+shared float sum_s[256];
+shared float sq_s[256];
+
+void main() {
+    uint g = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint cg = p.C / p.G;
+    uint count = p.N * cg;
+
+    float s = 0.0;
+    for (uint i = t; i < count; i += 256u) {
+        s += x[(i / cg) * p.C + g * cg + i % cg];
+    }
+    sum_s[t] = s;
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u) {
+        if (t < st) {
+            sum_s[t] += sum_s[t + st];
+        }
+        barrier();
+    }
+    float mean = sum_s[0] / float(count);
+    barrier();
+
+    float q = 0.0;
+    for (uint i = t; i < count; i += 256u) {
+        float d = x[(i / cg) * p.C + g * cg + i % cg] - mean;
+        q += d * d;
+    }
+    sq_s[t] = q;
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u) {
+        if (t < st) {
+            sq_s[t] += sq_s[t + st];
+        }
+        barrier();
+    }
+    float rstd = inversesqrt(sq_s[0] / float(count) + p.eps);
+
+    for (uint i = t; i < count; i += 256u) {
+        uint px = i / cg;
+        uint c = g * cg + i % cg;
+        float v = (x[px * p.C + c] - mean) * rstd * gamma[c] + beta[c];
+        if (p.silu != 0u) {
+            v = v / (1.0 + exp(-v));
+        }
+        y[px * p.C + c] = v;
+    }
+}
