@@ -17,6 +17,7 @@ use crate::error::{Error, Result};
 /// The compiled kernels, embedded at build time.
 const GEMM: &[u8] = include_bytes!("../shaders/gemm.spv");
 const GEMM_COOPMAT: &[u8] = include_bytes!("../shaders/gemm_coopmat.spv");
+const GEMM_COOPMAT_K64: &[u8] = include_bytes!("../shaders/gemm_coopmat_k64.spv");
 const CONV3X3_COOPMAT: &[u8] = include_bytes!("../shaders/conv3x3_coopmat.spv");
 const RMSNORM: &[u8] = include_bytes!("../shaders/rmsnorm.spv");
 const ROPE: &[u8] = include_bytes!("../shaders/rope.spv");
@@ -503,6 +504,8 @@ pub struct Ops {
     gemm: Kernel,
     /// Tensor-core GEMM, present only on devices that support it.
     gemm_coopmat: Option<Kernel>,
+    /// Tensor-core GEMM staging 64 values of K per step; needs K and N multiples of 64.
+    gemm_coopmat_k64: Option<Kernel>,
     /// Implicit-GEMM 3x3 convolution on tensor cores, present only with cooperative matrices.
     conv3x3_coopmat: Option<Kernel>,
     rmsnorm: Kernel,
@@ -560,6 +563,7 @@ impl Ops {
         Ok(Ops {
             gemm: gpu.kernel(GEMM, 3, 12)?,
             gemm_coopmat: if gpu.coopmat { Some(gpu.kernel(GEMM_COOPMAT, 3, 12)?) } else { None },
+            gemm_coopmat_k64: if gpu.coopmat { Some(gpu.kernel(GEMM_COOPMAT_K64, 3, 12)?) } else { None },
             conv3x3_coopmat: if gpu.coopmat { Some(gpu.kernel(CONV3X3_COOPMAT, 4, 16)?) } else { None },
             rmsnorm: gpu.kernel(RMSNORM, 3, 8)?,
             rope: gpu.kernel(ROPE, 1, 16)?,
@@ -583,6 +587,9 @@ impl Ops {
             k.destroy(gpu);
         }
         if let Some(k) = self.gemm_coopmat {
+            k.destroy(gpu);
+        }
+        if let Some(k) = self.gemm_coopmat_k64 {
             k.destroy(gpu);
         }
         if let Some(k) = self.conv3x3_coopmat {
@@ -621,6 +628,13 @@ impl Ops {
         let c = gpu.alloc_f32(rows * out)?;
         // Tensor cores when out tiles into 64-column blocks and k is a multiple of 16. A
         // partial row block at the end is handled in the shader.
+        if let Some(k) = &self.gemm_coopmat_k64 {
+            if out % 64 == 0 && inp % 64 == 0 {
+                let push = words(&[rows as u32, out as u32, inp as u32]);
+                gpu.dispatch(k, &[a, w, &c], &push, [(out / 64) as u32, rows.div_ceil(64) as u32, 1])?;
+                return Ok(c);
+            }
+        }
         if let Some(k) = &self.gemm_coopmat {
             if out % 64 == 0 && inp % 16 == 0 {
                 let push = words(&[rows as u32, out as u32, inp as u32]);
@@ -969,8 +983,9 @@ mod tests {
         }
         // 128 rows is two full blocks; 75 and 200 leave partial blocks, the case the
         // 8672-token image sequence needs.
-        for rows in [128usize, 75, 200] {
-            let (out, inp) = (192, 256);
+        // K of 256 takes the 64-wide kernel; K of 240 (a multiple of 16 only) takes the 16-wide one.
+        for (rows, inp) in [(128usize, 256usize), (75, 256), (200, 256), (75, 240)] {
+            let out = 192;
             let x = values(rows * inp, 31);
             let w: Vec<f32> = values(out * inp, 32)
                 .into_iter()
@@ -983,8 +998,32 @@ mod tests {
             let got = g.download_f32(&yb, rows * out).unwrap();
             let want = qwen3::linear(&x, rows, &w, out, inp);
             let (d, m) = max_diff(&got, &want);
-            println!("coopmat gemm, {rows} rows: max diff {d:.2e} against magnitude {m:.2}");
-            assert!(d <= 3e-3 * m.max(1.0), "gemm_coopmat at {rows} rows: max diff {d} against magnitude {m}");
+            println!("coopmat gemm, {rows} rows, k {inp}: max diff {d:.2e} against magnitude {m:.2}");
+            assert!(d <= 3e-3 * m.max(1.0), "gemm_coopmat at {rows} rows, k {inp}: max diff {d} against magnitude {m}");
+        }
+    }
+
+    /// Time of the tensor-core GEMM at the frame's largest transformer shape (8672 rows,
+    /// the fused qkv and MLP-in projection, 27648 outputs). K of 3072 takes the 64-wide
+    /// kernel; K of 3056 (a multiple of 16 only) takes the 16-wide one.
+    #[test]
+    #[ignore = "timing only; run with --ignored --nocapture"]
+    fn full_frame_gemm_timing() {
+        let Some((g, ops)) = open() else { return };
+        let rows = 8672usize;
+        let out = 27648usize;
+        let t0 = std::time::Instant::now();
+        g.free(g.alloc_f32(rows * out).unwrap());
+        println!("alloc + free of the {rows} x {out} output: {:.3} s", t0.elapsed().as_secs_f64());
+        for inp in [3072usize, 3056, 3072, 3056] {
+            let x = g.upload_f32(&values(rows * inp, 61)).unwrap();
+            let raw = vec![0x3fu8; out * inp * 2];
+            let w = g.upload_bytes(&raw).unwrap();
+            let t0 = std::time::Instant::now();
+            g.free(ops.gemm(&g, &x, rows, &w, out, inp).unwrap());
+            let secs = t0.elapsed().as_secs_f64();
+            let tflops = 2.0 * rows as f64 * out as f64 * inp as f64 / secs / 1e12;
+            println!("gemm {rows} x {out} x {inp}: {secs:.3} s, {tflops:.2} TFLOP/s");
         }
     }
 

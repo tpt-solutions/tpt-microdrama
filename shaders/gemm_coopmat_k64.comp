@@ -1,0 +1,102 @@
+#version 450
+// C[M,N] = A[M,K] * W[N,K]^T on tensor cores, with K staged 64 at a time.
+// Same contract as gemm_coopmat.comp (A f32 rounded to f16 while staging; W raw bf16, two
+// values per word, low half first; f32 accumulation and output), but each barrier pair
+// now covers 64 values of K, so the tensor-core work between barriers is four times as
+// large. A is read as vec4 and W as bf16 pairs. Requires N and K multiples of 64, and
+// subgroup size 32. M can be any size; rows past M load as zero and are not stored.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufA { vec4 a4[]; };
+layout(std430, binding = 1) readonly buffer BufW { uint w[]; };
+layout(std430, binding = 2) writeonly buffer BufC { float c[]; };
+
+layout(push_constant) uniform Dims { uint m; uint n; uint k; } dims;
+
+const uint BM = 64u;
+const uint BN = 64u;
+const uint BK = 64u;
+
+shared float16_t As[BM * BK]; // 64 rows x 64 k, row-major
+shared float16_t Bs[BN * BK]; // 64 output columns x 64 k, k contiguous (column-major for the B fragments)
+shared float Cs[BM * BN];     // the 64x64 result, staged so the store can check bounds
+
+void main() {
+    uint tileRow = gl_WorkGroupID.y * BM;
+    uint tileCol = gl_WorkGroupID.x * BN;
+    uint t = gl_LocalInvocationIndex;
+    uint sg = t / 32u;
+    uint sgRow = (sg / 2u) * 32u;
+    uint sgCol = (sg % 2u) * 32u;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 = acc00;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10 = acc00;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11 = acc00;
+
+    for (uint kk = 0u; kk < dims.k; kk += BK) {
+        // A: 64 rows x 64 k = 1024 vec4 chunks, 8 per thread. A chunk is four consecutive k
+        // of one row, so kk and the column are multiples of 4 and the reads are aligned.
+        for (uint i = 0u; i < 8u; ++i) {
+            uint idx = t + i * 128u;
+            uint ra = idx / 16u;
+            uint col = (idx % 16u) * 4u;
+            uint row = tileRow + ra;
+            vec4 x = vec4(0.0);
+            if (row < dims.m) {
+                x = a4[(row * dims.k + kk + col) / 4u];
+            }
+            As[ra * BK + col] = float16_t(x.x);
+            As[ra * BK + col + 1u] = float16_t(x.y);
+            As[ra * BK + col + 2u] = float16_t(x.z);
+            As[ra * BK + col + 3u] = float16_t(x.w);
+        }
+        // W: 64 columns x 64 k = 2048 bf16 pairs along k, 16 per thread. A pair is two
+        // consecutive k of one output column, which is one 32-bit word.
+        for (uint i = 0u; i < 16u; ++i) {
+            uint p = t + i * 128u;
+            uint nb = p / 32u;
+            uint kb = (p % 32u) * 2u;
+            uint word = w[((tileCol + nb) * dims.k + kk + kb) / 2u];
+            Bs[nb * BK + kb] = float16_t(uintBitsToFloat((word & 0xffffu) << 16u));
+            Bs[nb * BK + kb + 1u] = float16_t(uintBitsToFloat(word & 0xffff0000u));
+        }
+        barrier();
+
+        for (uint ks = 0u; ks < BK; ks += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b1;
+            coopMatLoad(a0, As, (sgRow + 0u) * BK + ks, BK, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1, As, (sgRow + 16u) * BK + ks, BK, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0, Bs, (sgCol + 0u) * BK + ks, BK, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, Bs, (sgCol + 16u) * BK + ks, BK, gl_CooperativeMatrixLayoutColumnMajor);
+
+            acc00 = coopMatMulAdd(a0, b0, acc00);
+            acc01 = coopMatMulAdd(a0, b1, acc01);
+            acc10 = coopMatMulAdd(a1, b0, acc10);
+            acc11 = coopMatMulAdd(a1, b1, acc11);
+        }
+        barrier();
+    }
+
+    coopMatStore(acc00, Cs, (sgRow + 0u) * BN + sgCol + 0u, BN, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc01, Cs, (sgRow + 0u) * BN + sgCol + 16u, BN, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc10, Cs, (sgRow + 16u) * BN + sgCol + 0u, BN, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc11, Cs, (sgRow + 16u) * BN + sgCol + 16u, BN, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint i = 0u; i < 32u; ++i) {
+        uint idx = t + i * 128u;
+        uint r = tileRow + idx / BN;
+        uint col = tileCol + idx % BN;
+        if (r < dims.m && col < dims.n) {
+            c[r * dims.n + col] = Cs[idx];
+        }
+    }
+}
