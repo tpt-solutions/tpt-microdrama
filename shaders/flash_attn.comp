@@ -39,7 +39,7 @@ const uint KS_LD = 136u; // padded key-row stride, halves: the score loads read 
 
 shared float16_t Qs[BQ * HD];  // 16 KB
 shared float16_t Ks[BKV * KS_LD]; // 8.5 KB, key rows
-shared float16_t Vs[BKV * HD]; // 8 KB, key rows
+shared float16_t Vs[BKV * KS_LD]; // 8 KB, key rows
 shared float Ss[BQ * SS_LD];     // 8.4 KB, scores of the current tile; later the accumulator and output staging
 shared float16_t Ps[BQ * PS_LD]; // 4.3 KB, unnormalised probabilities of the current tile
 shared float ms[BQ];           // running row maximum
@@ -81,8 +81,9 @@ void store_k(uint t, vec4 r[8]) {
 void store_v(uint t, vec4 r[8]) {
     for (uint i = 0u; i < 8u; ++i) {
         uint e = (t + i * 128u) * 4u;
-        Vs[e] = float16_t(r[i].x); Vs[e + 1u] = float16_t(r[i].y);
-        Vs[e + 2u] = float16_t(r[i].z); Vs[e + 3u] = float16_t(r[i].w);
+        uint o = (e / HD) * KS_LD + e % HD;
+        Vs[o] = float16_t(r[i].x); Vs[o + 1u] = float16_t(r[i].y);
+        Vs[o + 2u] = float16_t(r[i].z); Vs[o + 3u] = float16_t(r[i].w);
     }
 }
 
@@ -291,28 +292,28 @@ void main() {
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
             coopMatLoad(a, Ps, (sg * 16u) * PS_LD + kk, PS_LD, gl_CooperativeMatrixLayoutRowMajor);
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
-            coopMatLoad(b0, Vs, kk * HD + 0u, HD, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0, Vs, kk * KS_LD + 0u, KS_LD, gl_CooperativeMatrixLayoutRowMajor);
             acc0 = coopMatMulAdd(a, b0, acc0);
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b1;
-            coopMatLoad(b1, Vs, kk * HD + 16u, HD, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b1, Vs, kk * KS_LD + 16u, KS_LD, gl_CooperativeMatrixLayoutRowMajor);
             acc1 = coopMatMulAdd(a, b1, acc1);
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b2;
-            coopMatLoad(b2, Vs, kk * HD + 32u, HD, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b2, Vs, kk * KS_LD + 32u, KS_LD, gl_CooperativeMatrixLayoutRowMajor);
             acc2 = coopMatMulAdd(a, b2, acc2);
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b3;
-            coopMatLoad(b3, Vs, kk * HD + 48u, HD, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b3, Vs, kk * KS_LD + 48u, KS_LD, gl_CooperativeMatrixLayoutRowMajor);
             acc3 = coopMatMulAdd(a, b3, acc3);
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b4;
-            coopMatLoad(b4, Vs, kk * HD + 64u, HD, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b4, Vs, kk * KS_LD + 64u, KS_LD, gl_CooperativeMatrixLayoutRowMajor);
             acc4 = coopMatMulAdd(a, b4, acc4);
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b5;
-            coopMatLoad(b5, Vs, kk * HD + 80u, HD, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b5, Vs, kk * KS_LD + 80u, KS_LD, gl_CooperativeMatrixLayoutRowMajor);
             acc5 = coopMatMulAdd(a, b5, acc5);
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b6;
-            coopMatLoad(b6, Vs, kk * HD + 96u, HD, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b6, Vs, kk * KS_LD + 96u, KS_LD, gl_CooperativeMatrixLayoutRowMajor);
             acc6 = coopMatMulAdd(a, b6, acc6);
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b7;
-            coopMatLoad(b7, Vs, kk * HD + 112u, HD, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b7, Vs, kk * KS_LD + 112u, KS_LD, gl_CooperativeMatrixLayoutRowMajor);
             acc7 = coopMatMulAdd(a, b7, acc7);
         }
         barrier();
