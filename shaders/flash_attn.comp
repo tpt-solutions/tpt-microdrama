@@ -17,9 +17,10 @@
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
-layout(std430, binding = 0) readonly buffer BufQ { float q[]; };
-layout(std430, binding = 1) readonly buffer BufK { float k[]; };
-layout(std430, binding = 2) readonly buffer BufV { float v[]; };
+// Inputs are read four floats at a time; every row is 128 floats, so chunks never straddle rows.
+layout(std430, binding = 0) readonly buffer BufQ { vec4 q4[]; };
+layout(std430, binding = 1) readonly buffer BufK { vec4 k4[]; };
+layout(std430, binding = 2) readonly buffer BufV { vec4 v4[]; };
 layout(std430, binding = 3) writeonly buffer BufO { float outb[]; };
 
 layout(push_constant) uniform P {
@@ -45,24 +46,32 @@ bool visible(uint i, uint j) {
 }
 
 void load_k(uint kb, uint kvh, uint t) {
-    for (uint i = 0u; i < 32u; ++i) {
-        uint idx = t + i * 128u;
-        uint r = idx / HD;
-        uint d = idx % HD;
+    for (uint i = 0u; i < 8u; ++i) {
+        uint e = (t + i * 128u) * 4u;
+        uint r = e / HD;
+        uint d = e % HD;
         uint key = kb + r;
-        float x = key < p.valid ? k[key * p.nkv * HD + kvh * HD + d] : 0.0;
-        Ks[idx] = float16_t(x);
+        vec4 x = vec4(0.0);
+        if (key < p.valid) {
+            x = k4[(key * p.nkv * HD + kvh * HD + d) / 4u];
+        }
+        Ks[e] = float16_t(x.x); Ks[e + 1u] = float16_t(x.y);
+        Ks[e + 2u] = float16_t(x.z); Ks[e + 3u] = float16_t(x.w);
     }
 }
 
 void load_v(uint kb, uint kvh, uint t) {
-    for (uint i = 0u; i < 32u; ++i) {
-        uint idx = t + i * 128u;
-        uint r = idx / HD;
-        uint d = idx % HD;
+    for (uint i = 0u; i < 8u; ++i) {
+        uint e = (t + i * 128u) * 4u;
+        uint r = e / HD;
+        uint d = e % HD;
         uint key = kb + r;
-        float x = key < p.valid ? v[key * p.nkv * HD + kvh * HD + d] : 0.0;
-        Vs[idx] = float16_t(x);
+        vec4 x = vec4(0.0);
+        if (key < p.valid) {
+            x = v4[(key * p.nkv * HD + kvh * HD + d) / 4u];
+        }
+        Vs[e] = float16_t(x.x); Vs[e + 1u] = float16_t(x.y);
+        Vs[e + 2u] = float16_t(x.z); Vs[e + 3u] = float16_t(x.w);
     }
 }
 
@@ -94,13 +103,17 @@ void main() {
     uint sg = t / 32u;
     uint lane = t % 32u;
 
-    for (uint i = 0u; i < 64u; ++i) {
-        uint idx = t + i * 128u;
-        uint r = idx / HD;
-        uint d = idx % HD;
+    for (uint i = 0u; i < 16u; ++i) {
+        uint e = (t + i * 128u) * 4u;
+        uint r = e / HD;
+        uint d = e % HD;
         uint row = qb + r;
-        float x = row < p.seq ? q[row * p.nh * HD + h * HD + d] : 0.0;
-        Qs[idx] = float16_t(x);
+        vec4 x = vec4(0.0);
+        if (row < p.seq) {
+            x = q4[(row * p.nh * HD + h * HD + d) / 4u];
+        }
+        Qs[e] = float16_t(x.x); Qs[e + 1u] = float16_t(x.y);
+        Qs[e + 2u] = float16_t(x.z); Qs[e + 3u] = float16_t(x.w);
     }
     if (t < BQ) {
         ms[t] = -1e30;
