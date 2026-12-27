@@ -189,6 +189,13 @@ void main() {
         }
         barrier();
 
+        // The rescale is exact and skippable when no row in this subgroup's 16 rows changed its
+        // maximum (factor exactly 1). Late tiles rarely raise the maximum, so most skip it.
+        bool rescale = false;
+        for (uint q = 0u; q < 16u; ++q) {
+            rescale = rescale || alph[sg * 16u + q] != 1.0;
+        }
+        if (rescale) {
         // Rescale this subgroup's 16 rows of each accumulator. The scores in Ss are dead now,
         // so Ss stages each 16x16 fragment (256 floats per subgroup).
         coopMatStore(acc0, Ss, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -271,6 +278,7 @@ void main() {
         subgroupMemoryBarrierShared();
         subgroupBarrier();
         coopMatLoad(acc7, Ss, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        }
 
         store_v(t, vreg);
         if (tile + 1u < tiles) {
