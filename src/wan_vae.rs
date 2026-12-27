@@ -1,12 +1,15 @@
 //! The Wan2.1 VAE decoder on the Vulkan GPU: latents to RGB frames.
 //!
-//! Mirrors `tools/refgen/wan_vae_ref.py`, which decodes the whole latent sequence at once.
-//! Activations are fp32 `[C][T][H][W]` buffers on the device. Every convolution is a direct
-//! fp32 kernel, which is correct but slow; a tensor-core version comes after this matches.
-//! The attention middle block keeps one score row per query on the device, so its memory
-//! grows with (T * H * W)^2 / T and will need chunking at phone resolution.
+//! Mirrors `tools/refgen/wan_vae_ref.py`, but decodes the way Wan's own decoder does: one latent
+//! frame at a time. Each causal 3D convolution keeps the last two input frames, and each temporal
+//! upsample keeps the same kind of state, so the whole clip never has to be resident. Feature maps
+//! are pixel-major `[frame][y][x][channel]` fp32 buffers. Convolutions run as an implicit GEMM on
+//! tensor cores (f16 products, f32 accumulation).
+//!
+//! The streamed output matches the full-sequence reference up to the f16 rounding of the
+//! convolution inputs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::error::Result;
@@ -24,17 +27,18 @@ pub const LATENTS_STD: [f32; 16] = [
 ];
 const CHANNELS: usize = 16;
 
-const CONV3D: &[u8] = include_bytes!("../shaders/conv3d.spv");
-const RMS_CHANNEL: &[u8] = include_bytes!("../shaders/rms_channel.spv");
+const CONV: &[u8] = include_bytes!("../shaders/conv3d_coopmat.spv");
+const RMS: &[u8] = include_bytes!("../shaders/rms_pix.spv");
 const SILU: &[u8] = include_bytes!("../shaders/silu_inplace.spv");
-const UPSAMPLE2: &[u8] = include_bytes!("../shaders/upsample2.spv");
-const TIME_INTERLEAVE: &[u8] = include_bytes!("../shaders/time_interleave.spv");
-const ATTN_SCORES: &[u8] = include_bytes!("../shaders/attn_scores.spv");
-const ATTN_APPLY: &[u8] = include_bytes!("../shaders/attn_apply.spv");
+const UPSAMPLE2: &[u8] = include_bytes!("../shaders/upsample2_pix.spv");
+const INTERLEAVE: &[u8] = include_bytes!("../shaders/interleave_pix.spv");
+const CACHE_UPDATE: &[u8] = include_bytes!("../shaders/cache_update.spv");
+const GEMM: &[u8] = include_bytes!("../shaders/gemm_tc.spv");
+const SOFTMAX_ROWS: &[u8] = include_bytes!("../shaders/attn_softmax_rows.spv");
 
 const CHECKPOINT: &str = "Wan2.1_VAE.safetensors";
 
-/// A feature map on the device, laid out `[C][T][H][W]`.
+/// A pixel-major feature map on the device: `[t][h][w][c]`.
 pub struct Feat {
     buf: Buf,
     c: usize,
@@ -57,15 +61,49 @@ pub struct Video {
     pub rgb: Vec<f32>,
 }
 
+/// Per-stream state: the causal caches (two frames per convolution) and which temporal
+/// upsamples have already seen their first frame.
+#[derive(Default)]
+struct Stream {
+    caches: HashMap<String, Buf>,
+    seen: HashSet<String>,
+}
+
+impl Stream {
+    /// Takes the cache for `name`, or a zeroed one of `len` values if none exists yet.
+    fn take(&mut self, gpu: &Gpu, name: &str, len: usize) -> Result<Buf> {
+        match self.caches.remove(name) {
+            Some(buf) => Ok(buf),
+            None => gpu.upload_f32(&vec![0.0; len]),
+        }
+    }
+
+    fn put(&mut self, name: &str, buf: Buf) {
+        self.caches.insert(name.to_string(), buf);
+    }
+
+    /// True the first time `name` is seen.
+    fn first(&mut self, name: &str) -> bool {
+        self.seen.insert(name.to_string())
+    }
+
+    fn finish(self, gpu: &Gpu) {
+        for (_, buf) in self.caches {
+            gpu.free(buf);
+        }
+    }
+}
+
 pub struct Vae {
     ops: Ops,
-    conv3d: Kernel,
+    conv: Kernel,
     rms: Kernel,
     silu: Kernel,
     up2: Kernel,
     interleave: Kernel,
-    scores: Kernel,
-    apply: Kernel,
+    gemm: Kernel,
+    softmax_rows: Kernel,
+    cache_update: Kernel,
     weights: HashMap<String, Buf>,
     shapes: HashMap<String, Vec<usize>>,
 }
@@ -95,19 +133,40 @@ impl Vae {
         let mut weights = HashMap::new();
         let mut shapes = HashMap::new();
         for t in header.tensors() {
-            let values = f32_values(&header.read_bytes(t)?);
+            // The encoder's tensors are not used by the decoder.
+            if !(t.name.starts_with("decoder.") || t.name.starts_with("conv2.")) {
+                continue;
+            }
+            let mut values = f32_values(&header.read_bytes(t)?);
+            if t.name.ends_with(".weight") && t.shape.len() >= 4 {
+                // Convolution weights: [cout][cin][taps] -> [cout][taps][cin], so the kernel reads
+                // input channels as vec4s.
+                let (cout, cin) = (t.shape[0], t.shape[1]);
+                let taps: usize = t.shape[2..].iter().product();
+                assert_eq!(cin % 4, 0, "{} has cin {cin}", t.name);
+                let mut packed = vec![0f32; values.len()];
+                for co in 0..cout {
+                    for ci in 0..cin {
+                        for tap in 0..taps {
+                            packed[(co * taps + tap) * cin + ci] = values[(co * cin + ci) * taps + tap];
+                        }
+                    }
+                }
+                values = packed;
+            }
             weights.insert(t.name.clone(), gpu.upload_f32(&values)?);
             shapes.insert(t.name.clone(), t.shape.clone());
         }
         Ok(Vae {
             ops: Ops::new(gpu)?,
-            conv3d: gpu.kernel(CONV3D, 4, 64)?,
-            rms: gpu.kernel(RMS_CHANNEL, 3, 8)?,
+            conv: gpu.kernel(CONV, 5, 64)?,
+            rms: gpu.kernel(RMS, 3, 8)?,
             silu: gpu.kernel(SILU, 1, 4)?,
-            up2: gpu.kernel(UPSAMPLE2, 2, 12)?,
-            interleave: gpu.kernel(TIME_INTERLEAVE, 3, 16)?,
-            scores: gpu.kernel(ATTN_SCORES, 2, 16)?,
-            apply: gpu.kernel(ATTN_APPLY, 3, 12)?,
+            up2: gpu.kernel(UPSAMPLE2, 2, 16)?,
+            interleave: gpu.kernel(INTERLEAVE, 2, 12)?,
+            gemm: gpu.kernel(GEMM, 3, 48)?,
+            softmax_rows: gpu.kernel(SOFTMAX_ROWS, 1, 4)?,
+            cache_update: gpu.kernel(CACHE_UPDATE, 3, 8)?,
             weights,
             shapes,
         })
@@ -117,51 +176,40 @@ impl Vae {
         self.weights.get(name).unwrap_or_else(|| panic!("VAE tensor {name} missing"))
     }
 
-    /// Convolution with zero padding. `pad_t` pads the front of time (causal), `pad_s` the
-    /// spatial sides. `tbase`/`tvalid` select `tvalid` frames starting at `tbase`.
-    /// Output time = tvalid + pad_t + 1 - kt.
-    #[allow(clippy::too_many_arguments)]
-    fn conv(
-        &self,
-        gpu: &Gpu,
-        x: &Feat,
-        prefix: &str,
-        pad_t: usize,
-        pad_s: usize,
-        tbase: usize,
-        tvalid: usize,
-    ) -> Result<Feat> {
+    /// A 3D convolution over `x` with the causal state of `prefix`. A kernel with time taps
+    /// (kt = 3) reads its two cached frames first and then updates the cache; a 1x1x1 kernel
+    /// keeps no state. Output frames equal input frames.
+    fn conv_stream(&self, gpu: &Gpu, st: &mut Stream, x: &Feat, prefix: &str, pad_s: usize) -> Result<Feat> {
         let shape = &self.shapes[&format!("{prefix}.weight")];
         let (cout, kt, kh, kw) = if shape.len() == 5 {
             (shape[0], shape[2], shape[3], shape[4])
         } else {
             (shape[0], 1, shape[2], shape[3])
         };
-        let tout = tvalid + pad_t + 1 - kt;
-        let hout = x.h + 2 * pad_s + 1 - kh;
-        let wout = x.w + 2 * pad_s + 1 - kw;
-        let total = cout * tout * hout * wout;
-        let out = gpu.alloc_f32(total)?;
-        let push = pack(&[
-            x.c, cout, x.t, x.h, x.w, kt, kh, kw, pad_t, pad_s, tbase, tvalid, tout, hout, wout,
-        ]);
+        let (hout, wout) = (x.h + 2 * pad_s + 1 - kh, x.w + 2 * pad_s + 1 - kw);
+        let hwc = x.h * x.w * x.c;
+        let nprev = kt - 1;
+        let positions = x.t * hout * wout;
+        let cache = if nprev > 0 { Some(st.take(gpu, prefix, 2 * hwc)?) } else { None };
+        let out = gpu.alloc_f32(positions * cout)?;
+        let prev = cache.as_ref().unwrap_or(&x.buf);
+        let push = pack(&[x.c, cout, kt, kh, kw, pad_s, nprev, x.t, x.h, x.w, hout, wout]);
         gpu.dispatch(
-            &self.conv3d,
-            &[&x.buf, self.w(&format!("{prefix}.weight")), self.w(&format!("{prefix}.bias")), &out],
+            &self.conv,
+            &[prev, &x.buf, self.w(&format!("{prefix}.weight")), self.w(&format!("{prefix}.bias")), &out],
             &push,
-            groups(total, 64),
+            [cout.div_ceil(128) as u32, positions.div_ceil(128) as u32, 1],
         )?;
-        Ok(Feat { buf: out, c: cout, t: tout, h: hout, w: wout })
+        if let Some(old) = cache {
+            let new = gpu.alloc_f32(2 * hwc)?;
+            gpu.dispatch(&self.cache_update, &[&old, &x.buf, &new], &pack(&[hwc, x.t]), groups(2 * hwc, 64))?;
+            gpu.free(old);
+            st.put(prefix, new);
+        }
+        Ok(Feat { buf: out, c: cout, t: x.t, h: hout, w: wout })
     }
 
-    /// Causal convolution over all frames of `x`.
-    fn causal(&self, gpu: &Gpu, x: &Feat, prefix: &str, pad_s: usize) -> Result<Feat> {
-        let shape = &self.shapes[&format!("{prefix}.weight")];
-        let kt = if shape.len() == 5 { shape[2] } else { 1 };
-        self.conv(gpu, x, prefix, kt - 1, pad_s, 0, x.t)
-    }
-
-    /// Channel RMS norm with the per-channel `gamma` (Wan's `RMS_norm`).
+    /// Channel RMS norm with the per-channel `gamma`.
     fn rms(&self, gpu: &Gpu, x: &Feat, gamma: &str) -> Result<Feat> {
         let n = x.t * x.h * x.w;
         let out = gpu.alloc_f32(x.numel())?;
@@ -175,140 +223,172 @@ impl Vae {
         gpu.dispatch(&self.silu, &[&x.buf], &pack(&[n]), groups(n, 256))
     }
 
-    fn resblock(&self, gpu: &Gpu, x: &Feat, p: &str) -> Result<Feat> {
-        let h0 = self.rms(gpu, x, &format!("{p}.residual.0.gamma"))?;
-        self.silu(gpu, &h0)?;
-        let h1 = self.causal(gpu, &h0, &format!("{p}.residual.2"), 1)?;
-        gpu.free(h0.buf);
-        let h2 = self.rms(gpu, &h1, &format!("{p}.residual.3.gamma"))?;
-        gpu.free(h1.buf);
-        self.silu(gpu, &h2)?;
-        let h3 = self.causal(gpu, &h2, &format!("{p}.residual.6"), 1)?;
-        gpu.free(h2.buf);
+    fn resblock(&self, gpu: &Gpu, st: &mut Stream, x: &Feat, p: &str) -> Result<Feat> {
+        let mut h = self.rms(gpu, x, &format!("{p}.residual.0.gamma"))?;
+        self.silu(gpu, &h)?;
+        let next = self.conv_stream(gpu, st, &h, &format!("{p}.residual.2"), 1)?;
+        swap(gpu, &mut h, next);
+        let next = self.rms(gpu, &h, &format!("{p}.residual.3.gamma"))?;
+        swap(gpu, &mut h, next);
+        self.silu(gpu, &h)?;
+        let out = self.conv_stream(gpu, st, &h, &format!("{p}.residual.6"), 1)?;
+        gpu.free(h.buf);
         if self.shapes.contains_key(&format!("{p}.shortcut.weight")) {
-            let sc = self.causal(gpu, x, &format!("{p}.shortcut"), 0)?;
-            self.ops.add_assign(gpu, &h3.buf, &sc.buf, h3.numel())?;
+            let sc = self.conv_stream(gpu, st, x, &format!("{p}.shortcut"), 0)?;
+            self.ops.add_assign(gpu, &out.buf, &sc.buf, out.numel())?;
             gpu.free(sc.buf);
         } else {
-            self.ops.add_assign(gpu, &h3.buf, &x.buf, h3.numel())?;
+            self.ops.add_assign(gpu, &out.buf, &x.buf, out.numel())?;
         }
-        Ok(h3)
+        Ok(out)
     }
 
-    /// Single-head self-attention over the H*W positions of each frame, with a residual.
-    fn attention(&self, gpu: &Gpu, x: &Feat, p: &str) -> Result<Feat> {
-        let (c, t, n) = (x.c, x.t, x.h * x.w);
-        let tn = t * n;
+    /// Single-head self-attention over the H*W positions of one frame, with a residual.
+    /// Both products run on tensor cores through `gemm_tc`; only the row softmax is separate.
+    fn attention(&self, gpu: &Gpu, st: &mut Stream, x: &Feat, p: &str) -> Result<Feat> {
+        assert_eq!(x.t, 1, "attention runs on single frames");
+        let (c, n) = (x.c, x.h * x.w);
         let y = self.rms(gpu, x, &format!("{p}.norm.gamma"))?;
-        let qkv = self.conv(gpu, &y, &format!("{p}.to_qkv"), 0, 0, 0, t)?;
+        let qkv = self.conv_stream(gpu, st, &y, &format!("{p}.to_qkv"), 0)?;
         gpu.free(y.buf);
-        let scores = gpu.alloc_f32(t * n * n)?;
-        let mut push = pack(&[c, t, n]);
-        push.extend_from_slice(&(1.0 / (c as f32).sqrt()).to_le_bytes());
-        gpu.dispatch(&self.scores, &[&qkv.buf, &scores], &push, groups(tn, 64))?;
-        let o = gpu.alloc_f32(c * tn)?;
-        gpu.dispatch(&self.apply, &[&qkv.buf, &scores, &o], &pack(&[c, t, n]), groups(c * tn, 64))?;
+        // qkv is [N][3C]: q at column 0, k at C, v at 2C.
+        // scores[i][j] = q_i . k_j / sqrt(C)
+        let scores = gpu.alloc_f32(n * n)?;
+        self.gemm(gpu, &qkv.buf, &qkv.buf, &scores, (n, n, c), (0, 3 * c, 1, c, 1, 3 * c), 1.0 / (c as f32).sqrt())?;
+        gpu.dispatch(&self.softmax_rows, &[&scores], &pack(&[n]), groups(n, 64))?;
+        // attended[i][ch] = sum_j P[i][j] * v_j[ch]
+        let o = gpu.alloc_f32(n * c)?;
+        self.gemm(gpu, &scores, &qkv.buf, &o, (n, c, n), (0, n, 1, 2 * c, 3 * c, 1), 1.0)?;
         gpu.free(scores);
         gpu.free(qkv.buf);
-        let attended = Feat { buf: o, c, t, h: x.h, w: x.w };
-        let proj = self.conv(gpu, &attended, &format!("{p}.proj"), 0, 0, 0, t)?;
+        let attended = Feat { buf: o, c, t: 1, h: x.h, w: x.w };
+        let proj = self.conv_stream(gpu, st, &attended, &format!("{p}.proj"), 0)?;
         gpu.free(attended.buf);
         self.ops.add_assign(gpu, &proj.buf, &x.buf, proj.numel())?;
         Ok(proj)
     }
 
+    /// `c[m][n] = alpha * sum_k a(m, k) * b(k, n)` on tensor cores. `dims` is (m, n, k);
+    /// `a` is (row stride, k stride, column offset of k in `a`'s row) packed as
+    /// `(a_off, a_rs, a_ks)`, and `b` is (b_off, b_ks, b_ns) as in `gemm_tc.comp`.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm(
+        &self,
+        gpu: &Gpu,
+        a: &Buf,
+        b: &Buf,
+        out: &Buf,
+        (m, n, k): (usize, usize, usize),
+        (a_off, a_rs, a_ks, b_off, b_ks, b_ns): (usize, usize, usize, usize, usize, usize),
+        alpha: f32,
+    ) -> Result<()> {
+        let mut push = pack(&[m, n, k, a_off, a_rs, a_ks, b_off, b_ks, b_ns, n]);
+        push.extend_from_slice(&alpha.to_le_bytes());
+        gpu.dispatch(&self.gemm, &[a, b, out], &push, [n.div_ceil(128) as u32, m.div_ceil(128) as u32, 1])
+    }
+
     /// Nearest 2x spatial upsampling followed by the 3x3 convolution `{prefix}.resample.1`.
-    fn up_spatial(&self, gpu: &Gpu, x: &Feat, prefix: &str) -> Result<Feat> {
+    fn up_spatial(&self, gpu: &Gpu, st: &mut Stream, x: &Feat, prefix: &str) -> Result<Feat> {
         let (h, w) = (2 * x.h, 2 * x.w);
-        let u = gpu.alloc_f32(x.c * x.t * h * w)?;
-        gpu.dispatch(
-            &self.up2,
-            &[&x.buf, &u],
-            &pack(&[x.c * x.t, x.h, x.w]),
-            groups(x.c * x.t * h * w, 64),
-        )?;
+        let total = x.t * h * w * x.c;
+        let u = gpu.alloc_f32(total)?;
+        gpu.dispatch(&self.up2, &[&x.buf, &u], &pack(&[x.t, x.h, x.w, x.c]), groups(total, 64))?;
         let up = Feat { buf: u, c: x.c, t: x.t, h, w };
-        let y = self.conv(gpu, &up, &format!("{prefix}.resample.1"), 0, 1, 0, x.t)?;
+        let y = self.conv_stream(gpu, st, &up, &format!("{prefix}.resample.1"), 1)?;
         gpu.free(up.buf);
         Ok(y)
     }
 
-    /// Temporal 2x upsampling. The first frame is kept, and each later frame becomes two.
-    fn up_time(&self, gpu: &Gpu, x: Feat, prefix: &str) -> Result<Feat> {
-        if x.t == 1 {
+    /// Temporal 2x upsampling. The stream's first frame passes through as a single frame; every
+    /// later frame becomes two.
+    fn up_time(&self, gpu: &Gpu, st: &mut Stream, x: Feat, prefix: &str) -> Result<Feat> {
+        if st.first(prefix) {
             return Ok(x);
         }
-        let tn = x.t - 1;
-        let rest = self.conv(gpu, &x, &format!("{prefix}.time_conv"), 2, 0, 1, tn)?;
-        let total = x.c * (1 + 2 * tn) * x.h * x.w;
+        let rest = self.conv_stream(gpu, st, &x, &format!("{prefix}.time_conv"), 0)?;
+        let (m, hw, c) = (x.t, x.h * x.w, x.c);
+        let total = 2 * m * hw * c;
         let out = gpu.alloc_f32(total)?;
-        let hw = x.h * x.w;
-        gpu.dispatch(
-            &self.interleave,
-            &[&x.buf, &rest.buf, &out],
-            &pack(&[x.c, tn, hw, x.t]),
-            groups(total, 64),
-        )?;
+        gpu.dispatch(&self.interleave, &[&rest.buf, &out], &pack(&[m, hw, c]), groups(total, 64))?;
         gpu.free(rest.buf);
         gpu.free(x.buf);
-        Ok(Feat { buf: out, c: x.c, t: 1 + 2 * tn, h: x.h, w: x.w })
+        Ok(Feat { buf: out, c, t: 2 * m, h: x.h, w: x.w })
     }
 
-    /// Decodes a normalised latent `[16][t][h][w]` to video. The output is `[3][F][8h][8w]`
-    /// with F = 1 + 4 (t - 1).
-    pub fn decode(&self, gpu: &Gpu, latent: &[f32], t: usize, h: usize, w: usize) -> Result<Video> {
-        let n = t * h * w;
-        let mut z = vec![0f32; CHANNELS * n];
-        for ch in 0..CHANNELS {
-            for i in 0..n {
-                z[ch * n + i] = latent[ch * n + i] * LATENTS_STD[ch] + LATENTS_MEAN[ch];
-            }
-        }
-        let mut x = Feat { buf: gpu.upload_f32(&z)?, c: CHANNELS, t, h, w };
-
-        let next = self.causal(gpu, &x, "conv2", 0)?;
+    /// Decodes one latent frame through the stream, returning RGB `[t][8h][8w][3]`.
+    fn stream_frame(&self, gpu: &Gpu, st: &mut Stream, input: Feat) -> Result<Feat> {
+        let mut x = self.conv_stream(gpu, st, &input, "conv2", 0)?;
+        gpu.free(input.buf);
+        let next = self.conv_stream(gpu, st, &x, "decoder.conv1", 1)?;
         swap(gpu, &mut x, next);
-        let next = self.causal(gpu, &x, "decoder.conv1", 1)?;
+        let next = self.resblock(gpu, st, &x, "decoder.middle.0")?;
         swap(gpu, &mut x, next);
-        let next = self.resblock(gpu, &x, "decoder.middle.0")?;
+        let next = self.attention(gpu, st, &x, "decoder.middle.1")?;
         swap(gpu, &mut x, next);
-        let next = self.attention(gpu, &x, "decoder.middle.1")?;
-        swap(gpu, &mut x, next);
-        let next = self.resblock(gpu, &x, "decoder.middle.2")?;
+        let next = self.resblock(gpu, st, &x, "decoder.middle.2")?;
         swap(gpu, &mut x, next);
 
         for i in 0..15 {
             let p = format!("decoder.upsamples.{i}");
             match i {
                 3 | 7 => {
-                    x = self.up_time(gpu, x, &p)?;
-                    let next = self.up_spatial(gpu, &x, &p)?;
+                    x = self.up_time(gpu, st, x, &p)?;
+                    let next = self.up_spatial(gpu, st, &x, &p)?;
                     swap(gpu, &mut x, next);
                 }
                 11 => {
-                    let next = self.up_spatial(gpu, &x, &p)?;
+                    let next = self.up_spatial(gpu, st, &x, &p)?;
                     swap(gpu, &mut x, next);
                 }
                 _ => {
-                    let next = self.resblock(gpu, &x, &p)?;
+                    let next = self.resblock(gpu, st, &x, &p)?;
                     swap(gpu, &mut x, next);
                 }
             }
         }
 
         let g = self.rms(gpu, &x, "decoder.head.0.gamma")?;
+        swap(gpu, &mut x, g);
+        self.silu(gpu, &x)?;
+        let out = self.conv_stream(gpu, st, &x, "decoder.head.2", 1)?;
         gpu.free(x.buf);
-        self.silu(gpu, &g)?;
-        let out = self.causal(gpu, &g, "decoder.head.2", 1)?;
-        gpu.free(g.buf);
+        Ok(out)
+    }
 
-        let mut rgb = gpu.download_f32(&out.buf, out.numel())?;
-        for v in rgb.iter_mut() {
-            *v = v.clamp(-1.0, 1.0);
+    /// Decodes a normalised latent `[16][t][h][w]` to video, one latent frame at a time. The
+    /// output is `[3][F][8h][8w]` with F = 1 + 4 (t - 1).
+    pub fn decode(&self, gpu: &Gpu, latent: &[f32], t: usize, h: usize, w: usize) -> Result<Video> {
+        let (hw, n) = (h * w, t * h * w);
+        let frames = 1 + 4 * (t - 1);
+        let (oh, ow) = (8 * h, 8 * w);
+        let plane = oh * ow;
+        let mut rgb = vec![0f32; 3 * frames * plane];
+        let mut st = Stream::default();
+        let mut written = 0usize;
+        for k in 0..t {
+            let mut z = vec![0f32; hw * CHANNELS];
+            for pos in 0..hw {
+                for ch in 0..CHANNELS {
+                    z[pos * CHANNELS + ch] = latent[ch * n + k * hw + pos] * LATENTS_STD[ch] + LATENTS_MEAN[ch];
+                }
+            }
+            let input = Feat { buf: gpu.upload_f32(&z)?, c: CHANNELS, t: 1, h, w };
+            let out = self.stream_frame(gpu, &mut st, input)?;
+            let pixels = gpu.download_f32(&out.buf, out.numel())?;
+            for f in 0..out.t {
+                for p in 0..plane {
+                    for ch in 0..3 {
+                        let v = pixels[(f * plane + p) * 3 + ch].clamp(-1.0, 1.0);
+                        rgb[(ch * frames + written + f) * plane + p] = v;
+                    }
+                }
+            }
+            written += out.t;
+            gpu.free(out.buf);
         }
-        let video = Video { frames: out.t, height: out.h, width: out.w, rgb };
-        gpu.free(out.buf);
-        Ok(video)
+        assert_eq!(written, frames);
+        st.finish(gpu);
+        Ok(Video { frames, height: oh, width: ow, rgb })
     }
 }
 
@@ -341,15 +421,15 @@ mod tests {
         assert!(err < 0.02, "relative RMS {err}");
     }
 
-    /// One decode of a phone-sized latent slice, for timing and device memory.
-    /// `cargo test --release vae_decode_timing -- --ignored --nocapture`
+    /// Decodes a phone-sized latent (21 x 80 x 46 gives 81 x 640 x 368 video), for timing and
+    /// device memory. `cargo test --release vae_decode_phone -- --ignored --nocapture`
     #[test]
     #[ignore = "timing only; needs models/wan2.1-t2v-1.3b; run with --ignored --nocapture"]
-    fn vae_decode_timing() {
+    fn vae_decode_phone() {
         let dir = Path::new("models/wan2.1-t2v-1.3b");
         let gpu = Gpu::open().unwrap();
         let vae = Vae::open(&gpu, dir).unwrap();
-        let (t, h, w) = (3usize, 24usize, 40usize);
+        let (t, h, w) = (21usize, 80usize, 46usize);
         let latent: Vec<f32> = (0..CHANNELS * t * h * w).map(|i| ((i % 97) as f32 - 48.0) / 40.0).collect();
         let start = std::time::Instant::now();
         let video = vae.decode(&gpu, &latent, t, h, w).unwrap();

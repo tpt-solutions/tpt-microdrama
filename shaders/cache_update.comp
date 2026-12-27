@@ -1,0 +1,23 @@
+#version 450
+// Causal-conv state update. The window is [old cache (2 frames) ++ cur (m frames)]; the new
+// cache is its last two frames. Frames are hwc values each.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufOld { float oldc[]; };
+layout(std430, binding = 1) readonly buffer BufCur { float cur[]; };
+layout(std430, binding = 2) writeonly buffer BufNew { float newc[]; };
+
+layout(push_constant) uniform P { uint hwc; uint m; } p;
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= 2u * p.hwc) return;
+    uint f = id / p.hwc;
+    uint i = id % p.hwc;
+    uint w = p.m + f;
+    if (w < 2u) {
+        newc[id] = oldc[w * p.hwc + i];
+    } else {
+        newc[id] = cur[(w - 2u) * p.hwc + i];
+    }
+}

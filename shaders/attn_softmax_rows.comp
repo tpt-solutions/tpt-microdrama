@@ -1,0 +1,25 @@
+#version 450
+// In-place softmax over each row of an [N][N] score matrix. One thread per row.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer BufS { float s[]; };
+layout(push_constant) uniform P { uint n; } p;
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= p.n) return;
+    uint base = row * p.n;
+    float mx = -1e30;
+    for (uint j = 0u; j < p.n; ++j) {
+        mx = max(mx, s[base + j]);
+    }
+    float l = 0.0;
+    for (uint j = 0u; j < p.n; ++j) {
+        float e = exp(s[base + j] - mx);
+        s[base + j] = e;
+        l += e;
+    }
+    for (uint j = 0u; j < p.n; ++j) {
+        s[base + j] /= l;
+    }
+}

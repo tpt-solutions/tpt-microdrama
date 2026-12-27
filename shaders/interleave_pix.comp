@@ -1,0 +1,22 @@
+#version 450
+// Temporal doubling after a time convolution. rest is [m][hw][2C] with channel s*C + ch for
+// sub-frame s; out is [2m][hw][C], where out frame 2j + s is sub-frame s of input frame j.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufRest { float rest[]; };
+layout(std430, binding = 1) writeonly buffer BufY { float yout[]; };
+
+layout(push_constant) uniform P { uint m; uint hw; uint c; } p;
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    uint total = 2u * p.m * p.hw * p.c;
+    if (id >= total) return;
+    uint ch = id % p.c;
+    uint r = id / p.c;
+    uint pos = r % p.hw;
+    uint fo = r / p.hw;
+    uint j = fo / 2u;
+    uint s = fo % 2u;
+    yout[id] = rest[(j * p.hw + pos) * 2u * p.c + s * p.c + ch];
+}

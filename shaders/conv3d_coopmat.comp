@@ -1,0 +1,231 @@
+#version 450
+// Generic 3D convolution as an implicit GEMM on tensor cores, pixel-major in and out.
+//
+//   y[M, N] = im2col(window)[M, K] * W[N, K]^T + bias,
+//   M = mout * hout * wout output positions, N = cout, K = taps * cin, with tap-major k
+//   (k = tap * cin + ci, tap = (a * kh + b) * kw + c).
+//
+// The time window is [prev (nprev frames) ++ cur (mout frames)]; output frame to reads window
+// frames to + a, so a causal kt = 3 conv takes nprev = 2 cached frames. Spatial taps outside the
+// image are zero (pad_s). Activations are pixel-major [frame][y][x][channel] f32. Weights are
+// repacked on the host to [cout][tap][cin] f32. cin must be a multiple of 4, so each gather reads
+// four consecutive channels as one vec4. The GEMM runs in f16 with f32 accumulation. Out-of-range
+// k and n load as zero and are not stored. Subgroup size 32, 256 threads, 128 x 128 tiles.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufPrev { vec4 prev4[]; };
+layout(std430, binding = 1) readonly buffer BufCur { vec4 cur4[]; };
+layout(std430, binding = 2) readonly buffer BufW { vec4 w4[]; };
+layout(std430, binding = 3) readonly buffer BufB { float bias[]; };
+layout(std430, binding = 4) writeonly buffer BufY { float y[]; };
+
+layout(push_constant) uniform P {
+    uint cin; uint cout; uint kt; uint kh; uint kw; uint pad_s;
+    uint nprev; uint mout; uint hin; uint win; uint hout; uint wout;
+} p;
+
+const uint BM = 128u;
+const uint BN = 128u;
+const uint BK = 64u;
+
+shared float16_t As[BM * BK];
+shared float16_t Bs[BN * BK];
+shared float Cs[8 * 256];
+
+void main() {
+    uint tileRow = gl_WorkGroupID.y * BM;
+    uint tileCol = gl_WorkGroupID.x * BN;
+    uint t = gl_LocalInvocationIndex;
+    uint sg = t / 32u;
+    uint lane = t % 32u;
+    uint sgRow = (sg / 2u) * 32u;
+    uint sgCol = (sg % 2u) * 64u;
+    uint hwOut = p.hout * p.wout;
+    uint m = p.mout * hwOut;
+    uint taps = p.kt * p.kh * p.kw;
+    uint kTotal = taps * p.cin;
+    uint framePos = p.hin * p.win;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc02 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc03 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc12 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc13 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint k0 = 0u; k0 < kTotal; k0 += BK) {
+        // A: 128 rows x 16 vec4 chunks = 2048 chunks, 8 per thread.
+        for (uint i = 0u; i < 8u; ++i) {
+            uint idx = t + i * 256u;
+            uint r = idx / 16u;
+            uint kk = (idx % 16u) * 4u;
+            uint px = tileRow + r;
+            uint kg = k0 + kk;
+            vec4 v = vec4(0.0);
+            if (px < m && kg < kTotal) {
+                uint tap = kg / p.cin;
+                uint ci = kg % p.cin;
+                uint a = tap / (p.kh * p.kw);
+                uint b = (tap / p.kw) % p.kh;
+                uint c = tap % p.kw;
+                uint to = px / hwOut;
+                uint rem = px % hwOut;
+                uint yo = rem / p.wout;
+                uint xo = rem % p.wout;
+                uint j = to + a;
+                int yi = int(yo + b) - int(p.pad_s);
+                int xi = int(xo + c) - int(p.pad_s);
+                if (yi >= 0 && yi < int(p.hin) && xi >= 0 && xi < int(p.win)) {
+                    uint off4 = ((uint(yi) * p.win + uint(xi)) * p.cin + ci) / 4u;
+                    if (j < p.nprev) {
+                        v = prev4[j * framePos * p.cin / 4u + off4];
+                    } else {
+                        v = cur4[(j - p.nprev) * framePos * p.cin / 4u + off4];
+                    }
+                }
+            }
+            As[r * BK + kk] = float16_t(v.x);
+            As[r * BK + kk + 1u] = float16_t(v.y);
+            As[r * BK + kk + 2u] = float16_t(v.z);
+            As[r * BK + kk + 3u] = float16_t(v.w);
+        }
+        // B: 128 output channels x 16 vec4 chunks, 8 per thread.
+        for (uint i = 0u; i < 8u; ++i) {
+            uint idx = t + i * 256u;
+            uint nb = idx / 16u;
+            uint kk = (idx % 16u) * 4u;
+            uint co = tileCol + nb;
+            uint kg = k0 + kk;
+            vec4 v = vec4(0.0);
+            if (co < p.cout && kg < kTotal) {
+                uint tap = kg / p.cin;
+                uint ci = kg % p.cin;
+                v = w4[((co * taps + tap) * p.cin + ci) / 4u];
+            }
+            Bs[nb * BK + kk] = float16_t(v.x);
+            Bs[nb * BK + kk + 1u] = float16_t(v.y);
+            Bs[nb * BK + kk + 2u] = float16_t(v.z);
+            Bs[nb * BK + kk + 3u] = float16_t(v.w);
+        }
+        barrier();
+
+        for (uint ks = 0u; ks < BK; ks += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
+            coopMatLoad(a0, As, (sgRow + 0u) * BK + ks, BK, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1, As, (sgRow + 16u) * BK + ks, BK, gl_CooperativeMatrixLayoutRowMajor);
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
+            coopMatLoad(b0, Bs, (sgCol + 0u) * BK + ks, BK, gl_CooperativeMatrixLayoutColumnMajor);
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b1;
+            coopMatLoad(b1, Bs, (sgCol + 16u) * BK + ks, BK, gl_CooperativeMatrixLayoutColumnMajor);
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b2;
+            coopMatLoad(b2, Bs, (sgCol + 32u) * BK + ks, BK, gl_CooperativeMatrixLayoutColumnMajor);
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b3;
+            coopMatLoad(b3, Bs, (sgCol + 48u) * BK + ks, BK, gl_CooperativeMatrixLayoutColumnMajor);
+            acc00 = coopMatMulAdd(a0, b0, acc00);
+            acc01 = coopMatMulAdd(a0, b1, acc01);
+            acc02 = coopMatMulAdd(a0, b2, acc02);
+            acc03 = coopMatMulAdd(a0, b3, acc03);
+            acc10 = coopMatMulAdd(a1, b0, acc10);
+            acc11 = coopMatMulAdd(a1, b1, acc11);
+            acc12 = coopMatMulAdd(a1, b2, acc12);
+            acc13 = coopMatMulAdd(a1, b3, acc13);
+        }
+        barrier();
+    }
+
+    coopMatStore(acc00, Cs, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint e = 0u; e < 8u; ++e) {
+        uint idx = lane + e * 32u;
+        uint px = tileRow + sgRow + 0u + idx / 16u;
+        uint co = tileCol + sgCol + 0u + idx % 16u;
+        if (px < m && co < p.cout) {
+            y[px * p.cout + co] = Cs[sg * 256u + idx] + bias[co];
+        }
+    }
+    barrier();
+    coopMatStore(acc01, Cs, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint e = 0u; e < 8u; ++e) {
+        uint idx = lane + e * 32u;
+        uint px = tileRow + sgRow + 0u + idx / 16u;
+        uint co = tileCol + sgCol + 16u + idx % 16u;
+        if (px < m && co < p.cout) {
+            y[px * p.cout + co] = Cs[sg * 256u + idx] + bias[co];
+        }
+    }
+    barrier();
+    coopMatStore(acc02, Cs, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint e = 0u; e < 8u; ++e) {
+        uint idx = lane + e * 32u;
+        uint px = tileRow + sgRow + 0u + idx / 16u;
+        uint co = tileCol + sgCol + 32u + idx % 16u;
+        if (px < m && co < p.cout) {
+            y[px * p.cout + co] = Cs[sg * 256u + idx] + bias[co];
+        }
+    }
+    barrier();
+    coopMatStore(acc03, Cs, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint e = 0u; e < 8u; ++e) {
+        uint idx = lane + e * 32u;
+        uint px = tileRow + sgRow + 0u + idx / 16u;
+        uint co = tileCol + sgCol + 48u + idx % 16u;
+        if (px < m && co < p.cout) {
+            y[px * p.cout + co] = Cs[sg * 256u + idx] + bias[co];
+        }
+    }
+    barrier();
+    coopMatStore(acc10, Cs, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint e = 0u; e < 8u; ++e) {
+        uint idx = lane + e * 32u;
+        uint px = tileRow + sgRow + 16u + idx / 16u;
+        uint co = tileCol + sgCol + 0u + idx % 16u;
+        if (px < m && co < p.cout) {
+            y[px * p.cout + co] = Cs[sg * 256u + idx] + bias[co];
+        }
+    }
+    barrier();
+    coopMatStore(acc11, Cs, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint e = 0u; e < 8u; ++e) {
+        uint idx = lane + e * 32u;
+        uint px = tileRow + sgRow + 16u + idx / 16u;
+        uint co = tileCol + sgCol + 16u + idx % 16u;
+        if (px < m && co < p.cout) {
+            y[px * p.cout + co] = Cs[sg * 256u + idx] + bias[co];
+        }
+    }
+    barrier();
+    coopMatStore(acc12, Cs, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint e = 0u; e < 8u; ++e) {
+        uint idx = lane + e * 32u;
+        uint px = tileRow + sgRow + 16u + idx / 16u;
+        uint co = tileCol + sgCol + 32u + idx % 16u;
+        if (px < m && co < p.cout) {
+            y[px * p.cout + co] = Cs[sg * 256u + idx] + bias[co];
+        }
+    }
+    barrier();
+    coopMatStore(acc13, Cs, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint e = 0u; e < 8u; ++e) {
+        uint idx = lane + e * 32u;
+        uint px = tileRow + sgRow + 16u + idx / 16u;
+        uint co = tileCol + sgCol + 48u + idx % 16u;
+        if (px < m && co < p.cout) {
+            y[px * p.cout + co] = Cs[sg * 256u + idx] + bias[co];
+        }
+    }
+    barrier();
+}
