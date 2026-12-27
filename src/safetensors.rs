@@ -176,6 +176,15 @@ impl Header {
         self.file_len - self.data_start
     }
 
+    /// Reads `len` bytes of one tensor, starting `offset` bytes into it.
+    pub fn read_range(&self, t: &TensorInfo, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let mut f = File::open(&self.path)?;
+        f.seek(SeekFrom::Start(self.data_start + t.start + offset))?;
+        let mut buf = vec![0u8; len];
+        f.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
     /// Reads one tensor's raw little-endian bytes.
     pub fn read_bytes(&self, t: &TensorInfo) -> Result<Vec<u8>> {
         let mut f = File::open(&self.path)?;

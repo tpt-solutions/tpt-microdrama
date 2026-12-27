@@ -29,7 +29,9 @@ pub mod resample;
 pub mod safetensors;
 pub mod script;
 pub mod tokenizer;
+pub mod unigram;
 pub mod typesetter;
+pub mod wan_t5;
 
 pub use error::{Error, Result};
 pub use pipeline::{render, RenderOptions, RenderReport};

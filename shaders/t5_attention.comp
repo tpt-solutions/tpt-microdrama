@@ -1,0 +1,66 @@
+#version 450
+// Self-attention for the umT5 text encoder: softmax(q k^T + bias) v, with no 1/sqrt(d) scale
+// (T5 convention), keys j >= valid masked, and a relative position bias per head.
+// One invocation per (query i, head h): invocation g = i * heads + h. Queries past `valid`
+// are computed too, as Wan's encoder does; only their keys are masked.
+// q, k, v and out are [L][heads * hd] f32. buckets is [L][L] u32 (bucket of key j minus
+// query i), bias is [buckets][heads] f32 for this layer.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufQ { float q[]; };
+layout(std430, binding = 1) readonly buffer BufK { float k[]; };
+layout(std430, binding = 2) readonly buffer BufV { float v[]; };
+layout(std430, binding = 3) writeonly buffer BufO { float outb[]; };
+layout(std430, binding = 4) readonly buffer BufB { uint buckets[]; };
+layout(std430, binding = 5) readonly buffer BufT { float bias[]; };
+
+layout(push_constant) uniform P { uint len; uint valid; uint heads; uint hd; } p;
+
+void main() {
+    uint g = gl_GlobalInvocationID.x;
+    uint i = g / p.heads;
+    uint h = g % p.heads;
+    if (i >= p.len) {
+        return;
+    }
+    uint width = p.heads * p.hd;
+    uint qo = i * width + h * p.hd;
+
+    float m = -1e30;
+    for (uint j = 0u; j < p.valid; ++j) {
+        uint ko = j * width + h * p.hd;
+        float s = 0.0;
+        for (uint d = 0u; d < p.hd; ++d) {
+            s += q[qo + d] * k[ko + d];
+        }
+        s += bias[buckets[i * p.len + j] * p.heads + h];
+        m = max(m, s);
+    }
+    float l = 0.0;
+    for (uint j = 0u; j < p.valid; ++j) {
+        uint ko = j * width + h * p.hd;
+        float s = 0.0;
+        for (uint d = 0u; d < p.hd; ++d) {
+            s += q[qo + d] * k[ko + d];
+        }
+        s += bias[buckets[i * p.len + j] * p.heads + h];
+        l += exp(s - m);
+    }
+    float inv = l > 0.0 ? 1.0 / l : 0.0;
+
+    for (uint d = 0u; d < p.hd; ++d) {
+        outb[qo + d] = 0.0;
+    }
+    for (uint j = 0u; j < p.valid; ++j) {
+        uint ko = j * width + h * p.hd;
+        float s = 0.0;
+        for (uint d = 0u; d < p.hd; ++d) {
+            s += q[qo + d] * k[ko + d];
+        }
+        s += bias[buckets[i * p.len + j] * p.heads + h];
+        float pj = exp(s - m) * inv;
+        for (uint d = 0u; d < p.hd; ++d) {
+            outb[qo + d] += pj * v[ko + d];
+        }
+    }
+}

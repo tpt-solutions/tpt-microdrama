@@ -24,8 +24,8 @@ Weights: `models/wan2.1-t2v-1.3b` (git-ignored, on C:\tpt-models, 17 GB). Apache
 - Architecture (from `config.json` and the tensor names): dim 1536, 12 heads of 128, 30 blocks, FFN 8960, text_dim 4096, text_len 512, in_dim 16, freq_dim 256.
 
 Phases (each verified against a reference before the next):
-- [ ] **Decision (you):** allow a one-time Python conversion of the two `.pth` pickles to safetensors, under `tools/refgen`. It is a build-time step, not a runtime dependency, but it is outside "test references only". Alternative: write a small pickle reader in Rust.
-- [ ] umT5 encoder on the GPU (streamed per block), checked against a PyTorch reference.
+- [x] **Conversion (approved by you, 2026-12-28).** `tools/wan/convert_pth.py` converted both pickles to safetensors, keeping Wan's tensor names and dtypes (text encoder bf16, VAE f32). It is a one-time build step; the product reads only the safetensors files.
+- [x] umT5 encoder on the GPU (`src/wan_t5.rs`, shaders `t5_attention` and `gelu_mul`), streamed per tensor. Checked against `tools/refgen/t5_ref.py`: relative RMS 0.0021 and 0.0139 on the two test prompts (threshold 0.02), padding rows exactly zero. Token ids match the Python tokenizer exactly (`src/unigram.rs`; the `tokenizers` crate is Apache-only, so the Unigram tokenizer is written here and accepts ASCII text only). **Caveat:** the reference is my own mirror of Wan's T5 layer structure, not Wan's code. An independent check against Hugging Face UMT5 could not run here: the machine has 16 GB of RAM, and the model needs more. The attention kernel recomputes the scores three times; it is simple but slow, to optimise later.
 - [ ] Wan DiT forward pass: 3D patch embedding, RoPE over frames, height and width, self-attention with RMS q/k norm, cross-attention to the text, adaLN modulation. Use the fused attention kernel (head dimension 128 fits). Check against a PyTorch reference.
 - [ ] Flow-match sampler (flow shift, UniPC or Euler), checked against the reference scheduler.
 - [ ] Wan VAE decoder (causal 3D convolutions, temporal upsampling), checked against the reference.
