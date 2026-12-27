@@ -177,6 +177,11 @@ impl Decoder {
     }
 
     fn conv(&self, gpu: &Gpu, x: &Buf, (h, w): (usize, usize), c: &Conv) -> Result<Buf> {
+        if c.k == 3 {
+            if let Some(y) = self.ops.conv3x3(gpu, x, (h, w), (c.cin, c.cout), (&c.w, &c.b))? {
+                return Ok(y);
+            }
+        }
         let y = gpu.alloc_f32(h * w * c.cout)?;
         let push = push_u32(&[h, w, c.cin, c.cout, c.k]);
         gpu.dispatch(&self.conv, &[x, &c.w, &c.b, &y], &push, [groups(h * w, 16), groups(c.cout, 16), 1])?;

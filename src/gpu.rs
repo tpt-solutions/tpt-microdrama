@@ -17,6 +17,7 @@ use crate::error::{Error, Result};
 /// The compiled kernels, embedded at build time.
 const GEMM: &[u8] = include_bytes!("../shaders/gemm.spv");
 const GEMM_COOPMAT: &[u8] = include_bytes!("../shaders/gemm_coopmat.spv");
+const CONV3X3_COOPMAT: &[u8] = include_bytes!("../shaders/conv3x3_coopmat.spv");
 const RMSNORM: &[u8] = include_bytes!("../shaders/rmsnorm.spv");
 const ROPE: &[u8] = include_bytes!("../shaders/rope.spv");
 const BMM: &[u8] = include_bytes!("../shaders/bmm.spv");
@@ -491,6 +492,8 @@ pub struct Ops {
     gemm: Kernel,
     /// Tensor-core GEMM, present only on devices that support it.
     gemm_coopmat: Option<Kernel>,
+    /// Implicit-GEMM 3x3 convolution on tensor cores, present only with cooperative matrices.
+    conv3x3_coopmat: Option<Kernel>,
     rmsnorm: Kernel,
     rope: Kernel,
     bmm: Kernel,
@@ -546,6 +549,7 @@ impl Ops {
         Ok(Ops {
             gemm: gpu.kernel(GEMM, 3, 12)?,
             gemm_coopmat: if gpu.coopmat { Some(gpu.kernel(GEMM_COOPMAT, 3, 12)?) } else { None },
+            conv3x3_coopmat: if gpu.coopmat { Some(gpu.kernel(CONV3X3_COOPMAT, 4, 16)?) } else { None },
             rmsnorm: gpu.kernel(RMSNORM, 3, 8)?,
             rope: gpu.kernel(ROPE, 1, 16)?,
             bmm: gpu.kernel(BMM, 3, 64)?,
@@ -570,6 +574,9 @@ impl Ops {
         if let Some(k) = self.gemm_coopmat {
             k.destroy(gpu);
         }
+        if let Some(k) = self.conv3x3_coopmat {
+            k.destroy(gpu);
+        }
         self.rmsnorm.destroy(gpu);
         self.rope.destroy(gpu);
         self.bmm.destroy(gpu);
@@ -584,6 +591,21 @@ impl Ops {
     }
 
     /// `C[rows, out] = A[rows, in] * W[out, in]^T`, where W is raw bf16 (see [`Gpu::upload_bytes`]).
+    /// 3x3 convolution, stride 1 and padding 1, on pixel-major activations `x[h*w][cin]`,
+    /// with weights `[cout][cin][3][3]` (raw bf16) and f32 `bias[cout]`. Returns `None` when
+    /// the shape does not suit the tensor-core kernel (cin not a multiple of 16, cout not a
+    /// multiple of 64, or no cooperative matrices), and the caller uses its own path.
+    pub fn conv3x3(&self, gpu: &Gpu, x: &Buf, (h, w): (usize, usize), (cin, cout): (usize, usize), (weights, bias): (&Buf, &Buf)) -> Result<Option<Buf>> {
+        let Some(k) = &self.conv3x3_coopmat else { return Ok(None) };
+        if cin % 16 != 0 || cout % 64 != 0 {
+            return Ok(None);
+        }
+        let y = gpu.alloc_f32(h * w * cout)?;
+        let push = words(&[h as u32, w as u32, cin as u32, cout as u32]);
+        gpu.dispatch(k, &[x, weights, bias, &y], &push, [(cout / 64) as u32, (h * w).div_ceil(64) as u32, 1])?;
+        Ok(Some(y))
+    }
+
     pub fn gemm(&self, gpu: &Gpu, a: &Buf, rows: usize, w: &Buf, out: usize, inp: usize) -> Result<Buf> {
         let c = gpu.alloc_f32(rows * out)?;
         // Tensor cores when out tiles into 64-column blocks and k is a multiple of 16. A
@@ -1012,6 +1034,54 @@ mod tests {
         let t0 = std::time::Instant::now();
         g.free(ops.attention_chunked(&g, &q, &k, &v, (seq, nh, nh, hd), false, seq, ATTN_SCORE_FLOATS).unwrap());
         println!("attention, scalar chunked: {:.2} s", t0.elapsed().as_secs_f64());
+    }
+
+    /// The tensor-core 3x3 convolution matches a direct CPU convolution: odd image size
+    /// (partial pixel block, border taps), a bias, and weights rounded to bf16.
+    #[test]
+    fn conv3x3_coopmat_matches_direct() {
+        let Some((g, ops)) = open() else { return };
+        if !g.coopmat {
+            eprintln!("skipped: no cooperative-matrix support on this device");
+            return;
+        }
+        let (h, w, cin, cout) = (13usize, 9usize, 32usize, 128usize);
+        let x = values(h * w * cin, 51);
+        let bf: Vec<f32> = values(cout * cin * 9, 52).iter().map(|v| f32::from_bits(v.to_bits() & 0xffff_0000)).collect();
+        let mut raw = Vec::with_capacity(bf.len() * 2);
+        for v in &bf {
+            raw.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+        }
+        let bias = values(cout, 53);
+        let xb = g.upload_f32(&x).unwrap();
+        let wb = g.upload_bytes(&raw).unwrap();
+        let bb = g.upload_f32(&bias).unwrap();
+        let y = ops.conv3x3(&g, &xb, (h, w), (cin, cout), (&wb, &bb)).unwrap().expect("shape suits the kernel");
+        let got = g.download_f32(&y, h * w * cout).unwrap();
+        let mut worst = 0.0f32;
+        for oy in 0..h {
+            for ox in 0..w {
+                for co in 0..cout {
+                    let mut acc = bias[co];
+                    for ky in 0..3 {
+                        for kx in 0..3 {
+                            let (iy, ix) = (oy as isize + ky as isize - 1, ox as isize + kx as isize - 1);
+                            if iy < 0 || ix < 0 || iy >= h as isize || ix >= w as isize {
+                                continue;
+                            }
+                            for ci in 0..cin {
+                                let xv = x[((iy as usize) * w + ix as usize) * cin + ci];
+                                acc += xv * bf[((co * cin + ci) * 3 + ky) * 3 + kx];
+                            }
+                        }
+                    }
+                    let d = (got[(oy * w + ox) * cout + co] - acc).abs();
+                    worst = worst.max(d);
+                }
+            }
+        }
+        println!("conv3x3 coopmat: max abs diff {worst:.2e}");
+        assert!(worst < 0.02, "max abs diff {worst}");
     }
 
     /// The fused tensor-core attention matches the scalar path, for full and causal masks,
