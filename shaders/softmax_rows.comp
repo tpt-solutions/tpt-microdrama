@@ -1,0 +1,51 @@
+#version 450
+// Row softmax in place over `n` columns, one workgroup per row. Rows are laid out as
+// [batch, seq] with `seq` rows per batch. If causal, row i (its index within the batch)
+// may only see columns 0..=i; the rest are masked to zero weight.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) buffer BufS { float s[]; };
+layout(push_constant) uniform P { uint n; uint seq; uint causal; } p;
+
+shared float partial[128];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint i = row % p.seq;
+    uint limit = p.causal != 0u ? i + 1u : p.n;
+    uint base = row * p.n;
+
+    float mx = -3.4e38;
+    for (uint j = t; j < limit; j += 128u) {
+        mx = max(mx, s[base + j]);
+    }
+    partial[t] = mx;
+    barrier();
+    for (uint st = 64u; st > 0u; st >>= 1u) {
+        if (t < st) {
+            partial[t] = max(partial[t], partial[t + st]);
+        }
+        barrier();
+    }
+    mx = partial[0];
+    barrier();
+
+    float sum = 0.0;
+    for (uint j = t; j < limit; j += 128u) {
+        float e = exp(s[base + j] - mx);
+        s[base + j] = e;
+        sum += e;
+    }
+    partial[t] = sum;
+    barrier();
+    for (uint st = 64u; st > 0u; st >>= 1u) {
+        if (t < st) {
+            partial[t] += partial[t + st];
+        }
+        barrier();
+    }
+    float inv = 1.0 / partial[0];
+    for (uint j = t; j < p.n; j += 128u) {
+        s[base + j] = j < limit ? s[base + j] * inv : 0.0;
+    }
+}

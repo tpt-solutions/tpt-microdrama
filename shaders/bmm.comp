@@ -1,0 +1,44 @@
+#version 450
+// Batched tiled GEMM with explicit strides, one batch per workgroup z.
+//   C[z][i][j] = scale * sum_k A[z][i][k] * B[z / zdiv][k][j]
+// Element addresses are z*s + i*s_i + k*s_k for A, and (z/zdiv)*s + k*s_k + j*s_j for B.
+// Strides let one kernel do QK^T and PV on the [seq, heads, hd] layout without copies.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 0) readonly buffer BufA { float a[]; };
+layout(std430, binding = 1) readonly buffer BufB { float b[]; };
+layout(std430, binding = 2) writeonly buffer BufC { float c[]; };
+layout(push_constant) uniform P {
+    uint M; uint N; uint K;
+    uint a_z; uint a_i; uint a_k;
+    uint b_z; uint b_k; uint b_j;
+    uint c_z; uint c_i; uint c_j;
+    uint zdiv_b;
+    float scale;
+} p;
+
+shared float As[16][16];
+shared float Bs[16][16];
+
+void main() {
+    uint z = gl_WorkGroupID.z;
+    uint row = gl_GlobalInvocationID.y;
+    uint col = gl_GlobalInvocationID.x;
+    uint lr = gl_LocalInvocationID.y;
+    uint lc = gl_LocalInvocationID.x;
+    uint zb = z / p.zdiv_b;
+    float acc = 0.0;
+    for (uint t = 0u; t < p.K; t += 16u) {
+        uint ak = t + lc;
+        As[lr][lc] = (row < p.M && ak < p.K) ? a[z * p.a_z + row * p.a_i + ak * p.a_k] : 0.0;
+        uint bk = t + lr;
+        Bs[lr][lc] = (col < p.N && bk < p.K) ? b[zb * p.b_z + bk * p.b_k + col * p.b_j] : 0.0;
+        barrier();
+        for (uint k = 0u; k < 16u; ++k) {
+            acc += As[lr][k] * Bs[k][lc];
+        }
+        barrier();
+    }
+    if (row < p.M && col < p.N) {
+        c[z * p.c_z + row * p.c_i + col * p.c_j] = acc * p.scale;
+    }
+}

@@ -18,7 +18,8 @@ use crate::error::{Error, Result};
 const GEMM: &[u8] = include_bytes!("../shaders/gemm.spv");
 const RMSNORM: &[u8] = include_bytes!("../shaders/rmsnorm.spv");
 const ROPE: &[u8] = include_bytes!("../shaders/rope.spv");
-const ATTENTION: &[u8] = include_bytes!("../shaders/attention.spv");
+const BMM: &[u8] = include_bytes!("../shaders/bmm.spv");
+const SOFTMAX_ROWS: &[u8] = include_bytes!("../shaders/softmax_rows.spv");
 const SILU_MUL: &[u8] = include_bytes!("../shaders/silu_mul.spv");
 const ADD: &[u8] = include_bytes!("../shaders/add.spv");
 const LN_MODULATE: &[u8] = include_bytes!("../shaders/ln_modulate.spv");
@@ -435,7 +436,8 @@ pub struct Ops {
     gemm: Kernel,
     rmsnorm: Kernel,
     rope: Kernel,
-    attention: Kernel,
+    bmm: Kernel,
+    softmax_rows: Kernel,
     silu_mul: Kernel,
     add: Kernel,
     ln_modulate: Kernel,
@@ -449,6 +451,27 @@ fn words(xs: &[u32]) -> Vec<u8> {
     xs.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
+/// Push constants for `bmm.comp`: `(M, N, K)`, then the `(batch, row, k)` strides of A,
+/// `(batch, k, col)` of B, `(batch, row, col)` of C, the B batch divisor, and the scale.
+fn bmm_push(
+    (m, n, k): (usize, usize, usize),
+    a: (usize, usize, usize),
+    b: (usize, usize, usize),
+    c: (usize, usize, usize),
+    zdiv_b: usize,
+    scale: f32,
+) -> Vec<u8> {
+    let mut push = words(&[
+        m as u32, n as u32, k as u32,
+        a.0 as u32, a.1 as u32, a.2 as u32,
+        b.0 as u32, b.1 as u32, b.2 as u32,
+        c.0 as u32, c.1 as u32, c.2 as u32,
+        zdiv_b as u32,
+    ]);
+    push.extend_from_slice(&scale.to_le_bytes());
+    push
+}
+
 fn groups_for(n: usize, local: u32) -> u32 {
     (n as u32).div_ceil(local)
 }
@@ -460,7 +483,8 @@ impl Ops {
             gemm: gpu.kernel(GEMM, 3, 12)?,
             rmsnorm: gpu.kernel(RMSNORM, 3, 8)?,
             rope: gpu.kernel(ROPE, 1, 16)?,
-            attention: gpu.kernel(ATTENTION, 4, 24)?,
+            bmm: gpu.kernel(BMM, 3, 56)?,
+            softmax_rows: gpu.kernel(SOFTMAX_ROWS, 1, 12)?,
             silu_mul: gpu.kernel(SILU_MUL, 2, 4)?,
             add: gpu.kernel(ADD, 2, 4)?,
             ln_modulate: gpu.kernel(LN_MODULATE, 4, 8)?,
@@ -476,7 +500,8 @@ impl Ops {
         self.gemm.destroy(gpu);
         self.rmsnorm.destroy(gpu);
         self.rope.destroy(gpu);
-        self.attention.destroy(gpu);
+        self.bmm.destroy(gpu);
+        self.softmax_rows.destroy(gpu);
         self.silu_mul.destroy(gpu);
         self.add.destroy(gpu);
         self.ln_modulate.destroy(gpu);
@@ -538,11 +563,39 @@ impl Ops {
         causal: bool,
     ) -> Result<Buf> {
         let (seq, nh, nkv, hd) = dims;
+        if nkv == 0 || nh % nkv != 0 {
+            return Err(crate::error::Error::Model(format!("{nh} query heads do not group over {nkv} kv heads")));
+        }
+        let group = nh / nkv;
+        let scale = 1.0 / (hd as f32).sqrt();
+        // Scores S[h, i, j] = scale * q_i . k_j for each head, read straight from [seq, heads, hd].
+        let scores = gpu.alloc_f32(nh * seq * seq)?;
+        gpu.dispatch(
+            &self.bmm,
+            &[q, k, &scores],
+            &bmm_push(
+                (seq, seq, hd),
+                (hd, nh * hd, 1),
+                (hd, 1, nkv * hd),
+                (seq * seq, seq, 1),
+                group,
+                scale,
+            ),
+            [groups_for(seq, 16), groups_for(seq, 16), nh as u32],
+        )?;
+        let mut sm = (seq as u32).to_le_bytes().to_vec();
+        sm.extend_from_slice(&(seq as u32).to_le_bytes());
+        sm.extend_from_slice(&words(&[causal as u32]));
+        gpu.dispatch(&self.softmax_rows, &[&scores], &sm, [(nh * seq) as u32, 1, 1])?;
+        // Out[i, h, d] = sum_j P[h, i, j] v_j,h,d, written in the [seq, heads, hd] layout.
         let out = gpu.alloc_f32(seq * nh * hd)?;
-        let mut push = words(&[seq as u32, nh as u32, nkv as u32, hd as u32]);
-        push.extend_from_slice(&(1.0 / (hd as f32).sqrt()).to_le_bytes());
-        push.extend_from_slice(&words(&[causal as u32]));
-        gpu.dispatch(&self.attention, &[q, k, v, &out], &push, [groups_for(seq * nh, 64), 1, 1])?;
+        gpu.dispatch(
+            &self.bmm,
+            &[&scores, v, &out],
+            &bmm_push((seq, hd, seq), (seq * seq, seq, 1), (hd, nkv * hd, 1), (hd, nh * hd, 1), group, 1.0),
+            [groups_for(hd, 16), groups_for(seq, 16), nh as u32],
+        )?;
+        gpu.free(scores);
         Ok(out)
     }
 
@@ -739,6 +792,43 @@ mod tests {
         let got = g.download_f32(&ob, seq * nh * hd).unwrap();
         let want = qwen3::causal_attention(&q, &k, &v, seq, nh, nkv, hd);
         assert_close("attention", &got, &want);
+    }
+
+    /// Full (non-causal) attention, as FLUX uses it, against a direct CPU computation.
+    #[test]
+    fn attention_full_matches_cpu() {
+        let Some((g, ops)) = open() else { return };
+        let (seq, nh, nkv, hd) = (11, 6, 3, 8);
+        let q = values(seq * nh * hd, 21);
+        let k = values(seq * nkv * hd, 22);
+        let v = values(seq * nkv * hd, 23);
+        let qb = g.upload_f32(&q).unwrap();
+        let kb = g.upload_f32(&k).unwrap();
+        let vb = g.upload_f32(&v).unwrap();
+        let ob = ops.attention(&g, &qb, &kb, &vb, (seq, nh, nkv, hd), false).unwrap();
+        let got = g.download_f32(&ob, seq * nh * hd).unwrap();
+
+        let group = nh / nkv;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut want = vec![0f32; seq * nh * hd];
+        for i in 0..seq {
+            for h in 0..nh {
+                let kv = h / group;
+                let s: Vec<f32> = (0..seq)
+                    .map(|j| {
+                        scale * (0..hd).map(|d| q[(i * nh + h) * hd + d] * k[(j * nkv + kv) * hd + d]).sum::<f32>()
+                    })
+                    .collect();
+                let mx = s.iter().cloned().fold(f32::MIN, f32::max);
+                let e: Vec<f32> = s.iter().map(|x| (x - mx).exp()).collect();
+                let z: f32 = e.iter().sum();
+                for d in 0..hd {
+                    want[(i * nh + h) * hd + d] =
+                        (0..seq).map(|j| e[j] / z * v[(j * nkv + kv) * hd + d]).sum();
+                }
+            }
+        }
+        assert_close("attention_full", &got, &want);
     }
 
     #[test]
