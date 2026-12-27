@@ -1,0 +1,205 @@
+#version 450
+// Fused attention on tensor cores, for head dimension 128. One workgroup (four 32-lane
+// subgroups) computes 64 query rows of one head. Scores never leave shared memory.
+//
+// Two passes over the keys, in tiles of 32:
+//   pass 1: the row maximum m and the sum of exponentials l, per query;
+//   pass 2: P = exp(s - m) / l, then O += P V on tensor cores.
+// Two passes instead of an online rescale keep the output accumulators fixed, which is
+// awkward with opaque cooperative-matrix fragments. QK^T is computed twice.
+//
+// Layout: q [seq][nh][hd], k and v [seq][nkv][hd], out [seq][nh][hd], all f32. Q, K and V
+// are rounded to f16 for the tensor-core products; scores and sums are f32.
+// Keys j are visible to query i when j < valid, and when j <= i if causal.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufQ { float q[]; };
+layout(std430, binding = 1) readonly buffer BufK { float k[]; };
+layout(std430, binding = 2) readonly buffer BufV { float v[]; };
+layout(std430, binding = 3) writeonly buffer BufO { float outb[]; };
+
+layout(push_constant) uniform P {
+    uint seq; uint nh; uint nkv; uint valid; uint causal; float scale;
+} p;
+
+const uint BQ = 64u;
+const uint BKV = 32u;
+const uint HD = 128u;
+
+shared float16_t Qs[BQ * HD];  // 16 KB
+shared float16_t Ks[BKV * HD]; // 8 KB, key rows
+shared float16_t Vs[BKV * HD]; // 8 KB, key rows
+shared float Ss[BQ * BKV];     // 8 KB, scores of the current tile (also output staging)
+shared float16_t Ps[BQ * BKV]; // 4 KB, probabilities of the current tile
+shared float ms[BQ];          // running row maximum
+shared float ls[BQ];          // running row sum of exponentials
+shared float rowMax[128];     // per-thread partial maxima, two per row
+shared float rowSum[128];     // per-thread partial sums, two per row
+
+bool visible(uint i, uint j) {
+    return j < p.valid && (p.causal == 0u || j <= i);
+}
+
+void load_k(uint kb, uint kvh, uint t) {
+    for (uint i = 0u; i < 32u; ++i) {
+        uint idx = t + i * 128u;
+        uint r = idx / HD;
+        uint d = idx % HD;
+        uint key = kb + r;
+        float x = key < p.valid ? k[key * p.nkv * HD + kvh * HD + d] : 0.0;
+        Ks[idx] = float16_t(x);
+    }
+}
+
+void load_v(uint kb, uint kvh, uint t) {
+    for (uint i = 0u; i < 32u; ++i) {
+        uint idx = t + i * 128u;
+        uint r = idx / HD;
+        uint d = idx % HD;
+        uint key = kb + r;
+        float x = key < p.valid ? v[key * p.nkv * HD + kvh * HD + d] : 0.0;
+        Vs[idx] = float16_t(x);
+    }
+}
+
+// Ss[16 rows of this subgroup, 32 keys] = Q K^T for the loaded key tile.
+void scores(uint sg) {
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s0 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s1 = s0;
+    for (uint kd = 0u; kd < HD; kd += 16u) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b1;
+        // A = Q rows (row-major). B(d, j) = K[j][d] lives at Ks[j * HD + d], column-major.
+        coopMatLoad(a, Qs, (sg * 16u) * HD + kd, HD, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b0, Ks, kd, HD, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b1, Ks, 16u * HD + kd, HD, gl_CooperativeMatrixLayoutColumnMajor);
+        s0 = coopMatMulAdd(a, b0, s0);
+        s1 = coopMatMulAdd(a, b1, s1);
+    }
+    coopMatStore(s0, Ss, (sg * 16u) * BKV + 0u, BKV, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(s1, Ss, (sg * 16u) * BKV + 16u, BKV, gl_CooperativeMatrixLayoutRowMajor);
+}
+
+void main() {
+    uint qb = gl_WorkGroupID.x * BQ;
+    uint h = gl_WorkGroupID.y;
+    uint kvh = h / (p.nh / p.nkv);
+    uint t = gl_LocalInvocationIndex;
+    uint sg = t / 32u;
+    uint lane = t % 32u;
+
+    for (uint i = 0u; i < 64u; ++i) {
+        uint idx = t + i * 128u;
+        uint r = idx / HD;
+        uint d = idx % HD;
+        uint row = qb + r;
+        float x = row < p.seq ? q[row * p.nh * HD + h * HD + d] : 0.0;
+        Qs[idx] = float16_t(x);
+    }
+    if (t < BQ) {
+        ms[t] = -1e30;
+        ls[t] = 0.0;
+    }
+    barrier();
+
+    uint keyEnd = p.valid;
+    if (p.causal != 0u) {
+        keyEnd = min(keyEnd, qb + BQ);
+    }
+    uint tiles = (keyEnd + BKV - 1u) / BKV;
+
+    // Pass 1: row maximum and sum of exponentials.
+    for (uint tile = 0u; tile < tiles; ++tile) {
+        uint kb = tile * BKV;
+        load_k(kb, kvh, t);
+        barrier();
+        scores(sg);
+        barrier();
+        // Two threads per row, each over 16 of the 32 keys of the tile.
+        uint r = t / 2u;
+        uint hf = t % 2u;
+        uint i = qb + r;
+        float mOld = ms[r];
+        float pm = -1e30;
+        for (uint c = hf * 16u; c < hf * 16u + 16u; ++c) {
+            if (visible(i, kb + c)) {
+                pm = max(pm, Ss[r * BKV + c] * p.scale);
+            }
+        }
+        rowMax[t] = pm;
+        barrier();
+        float mx = max(mOld, max(rowMax[2u * r], rowMax[2u * r + 1u]));
+        float ps = 0.0;
+        for (uint c = hf * 16u; c < hf * 16u + 16u; ++c) {
+            if (visible(i, kb + c)) {
+                ps += exp(Ss[r * BKV + c] * p.scale - mx);
+            }
+        }
+        rowSum[t] = ps;
+        barrier();
+        if (hf == 0u) {
+            ms[r] = mx;
+            ls[r] = ls[r] * exp(mOld - mx) + rowSum[2u * r] + rowSum[2u * r + 1u];
+        }
+        barrier();
+    }
+
+    // Pass 2: O = sum_j P_j V_j, with P normalised by the final m and l.
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[8];
+    for (uint dn = 0u; dn < 8u; ++dn) {
+        acc[dn] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    }
+    for (uint tile = 0u; tile < tiles; ++tile) {
+        uint kb = tile * BKV;
+        load_k(kb, kvh, t);
+        barrier();
+        scores(sg);
+        barrier();
+        {
+            uint r = t / 2u;
+            uint hf = t % 2u;
+            uint i = qb + r;
+            float mx = ms[r];
+            float l = ls[r];
+            float inv = l > 0.0 ? 1.0 / l : 0.0;
+            for (uint c = hf * 16u; c < hf * 16u + 16u; ++c) {
+                float pv = visible(i, kb + c) ? exp(Ss[r * BKV + c] * p.scale - mx) * inv : 0.0;
+                Ps[r * BKV + c] = float16_t(pv);
+            }
+        }
+        load_v(kb, kvh, t);
+        barrier();
+        for (uint kk = 0u; kk < BKV; kk += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopMatLoad(a, Ps, (sg * 16u) * BKV + kk, BKV, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint dn = 0u; dn < 8u; ++dn) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+                coopMatLoad(b, Vs, kk * HD + dn * 16u, HD, gl_CooperativeMatrixLayoutRowMajor);
+                acc[dn] = coopMatMulAdd(a, b, acc[dn]);
+            }
+        }
+        barrier();
+    }
+
+    // Store: each subgroup stages its 16x16 fragments through its own 256 floats of Ss.
+    for (uint dn = 0u; dn < 8u; ++dn) {
+        coopMatStore(acc[dn], Ss, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        for (uint i = 0u; i < 8u; ++i) {
+            uint idx = lane + i * 32u;
+            uint r = idx / 16u;
+            uint c = idx % 16u;
+            uint row = qb + sg * 16u + r;
+            if (row < p.seq) {
+                outb[row * p.nh * HD + h * HD + dn * 16u + c] = Ss[sg * 256u + idx];
+            }
+        }
+        barrier();
+    }
+}

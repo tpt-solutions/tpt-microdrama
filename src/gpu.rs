@@ -21,6 +21,7 @@ const RMSNORM: &[u8] = include_bytes!("../shaders/rmsnorm.spv");
 const ROPE: &[u8] = include_bytes!("../shaders/rope.spv");
 const BMM: &[u8] = include_bytes!("../shaders/bmm.spv");
 const SOFTMAX_ROWS: &[u8] = include_bytes!("../shaders/softmax_rows.spv");
+const FLASH_ATTN: &[u8] = include_bytes!("../shaders/flash_attn.spv");
 /// Attention score floats per chunk of query rows (1 << 27 floats = 512 MB).
 const ATTN_SCORE_FLOATS: usize = 1 << 27;
 const SILU_MUL: &[u8] = include_bytes!("../shaders/silu_mul.spv");
@@ -494,6 +495,8 @@ pub struct Ops {
     rope: Kernel,
     bmm: Kernel,
     softmax_rows: Kernel,
+    /// Fused tensor-core attention for head dimension 128, present only with cooperative matrices.
+    flash_attn: Option<Kernel>,
     silu_mul: Kernel,
     add: Kernel,
     ln_modulate: Kernel,
@@ -547,6 +550,7 @@ impl Ops {
             rope: gpu.kernel(ROPE, 1, 16)?,
             bmm: gpu.kernel(BMM, 3, 64)?,
             softmax_rows: gpu.kernel(SOFTMAX_ROWS, 1, 20)?,
+            flash_attn: if gpu.coopmat { Some(gpu.kernel(FLASH_ATTN, 4, 24)?) } else { None },
             silu_mul: gpu.kernel(SILU_MUL, 2, 4)?,
             add: gpu.kernel(ADD, 2, 4)?,
             ln_modulate: gpu.kernel(LN_MODULATE, 4, 8)?,
@@ -560,6 +564,9 @@ impl Ops {
     /// Frees every kernel.
     pub fn destroy(self, gpu: &Gpu) {
         self.gemm.destroy(gpu);
+        if let Some(k) = self.flash_attn {
+            k.destroy(gpu);
+        }
         if let Some(k) = self.gemm_coopmat {
             k.destroy(gpu);
         }
@@ -653,6 +660,17 @@ impl Ops {
         causal: bool,
         valid: usize,
     ) -> Result<Buf> {
+        let (seq, nh, nkv, hd) = dims;
+        // Fused kernel when it applies: head dimension 128 and a valid head grouping.
+        if let Some(flash) = &self.flash_attn {
+            if hd == 128 && nkv > 0 && nh % nkv == 0 && seq > 0 {
+                let out = gpu.alloc_f32(seq * nh * hd)?;
+                let mut push = words(&[seq as u32, nh as u32, nkv as u32, valid as u32, causal as u32]);
+                push.extend_from_slice(&(1.0 / (hd as f32).sqrt()).to_le_bytes());
+                gpu.dispatch(flash, &[q, k, v, &out], &push, [seq.div_ceil(64) as u32, nh as u32, 1])?;
+                return Ok(out);
+            }
+        }
         self.attention_chunked(gpu, q, k, v, dims, causal, valid, ATTN_SCORE_FLOATS)
     }
 
@@ -976,6 +994,48 @@ mod tests {
         let got = g.download_f32(&ob, seq * nh * hd).unwrap();
         let want = qwen3::causal_attention(&q, &k, &v, seq, nh, nkv, hd);
         assert_close("attention", &got, &want);
+    }
+
+    /// Time for one attention call at the frame's length (8672 tokens, 24 heads, hd 128),
+    /// fused and scalar. `cargo test --release full_frame_attention_timing -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn full_frame_attention_timing() {
+        let Some((g, ops)) = open() else { return };
+        let (seq, nh, hd) = (8672usize, 24usize, 128usize);
+        let q = g.upload_f32(&values(seq * nh * hd, 1)).unwrap();
+        let k = g.upload_f32(&values(seq * nh * hd, 2)).unwrap();
+        let v = g.upload_f32(&values(seq * nh * hd, 3)).unwrap();
+        let t0 = std::time::Instant::now();
+        g.free(ops.attention(&g, &q, &k, &v, (seq, nh, nh, hd), false).unwrap());
+        println!("attention, fused: {:.2} s", t0.elapsed().as_secs_f64());
+        let t0 = std::time::Instant::now();
+        g.free(ops.attention_chunked(&g, &q, &k, &v, (seq, nh, nh, hd), false, seq, ATTN_SCORE_FLOATS).unwrap());
+        println!("attention, scalar chunked: {:.2} s", t0.elapsed().as_secs_f64());
+    }
+
+    /// The fused tensor-core attention matches the scalar path, for full and causal masks,
+    /// padded keys, and sequence lengths that are not multiples of 64 or 32.
+    #[test]
+    fn flash_attention_matches_scalar() {
+        let Some((g, ops)) = open() else { return };
+        if !g.coopmat {
+            eprintln!("skipped: no cooperative-matrix support on this device");
+            return;
+        }
+        let (nh, nkv, hd) = (4usize, 2usize, 128usize);
+        for (seq, causal, valid) in [(150usize, false, 150usize), (150, true, 150), (150, true, 97), (70, false, 70)] {
+            let qb = g.upload_f32(&values(seq * nh * hd, 41)).unwrap();
+            let kb = g.upload_f32(&values(seq * nkv * hd, 42)).unwrap();
+            let vb = g.upload_f32(&values(seq * nkv * hd, 43)).unwrap();
+            let fast = ops.attention_valid(&g, &qb, &kb, &vb, (seq, nh, nkv, hd), causal, valid).unwrap();
+            let slow = ops.attention_chunked(&g, &qb, &kb, &vb, (seq, nh, nkv, hd), causal, valid, ATTN_SCORE_FLOATS).unwrap();
+            let a = g.download_f32(&fast, seq * nh * hd).unwrap();
+            let b = g.download_f32(&slow, seq * nh * hd).unwrap();
+            let (d, m) = max_diff(&a, &b);
+            println!("flash attention seq {seq} causal {causal} valid {valid}: max diff {d:.2e} against magnitude {m:.2}");
+            assert!(d <= 5e-3 * m.max(1.0), "flash attention differs by {d} (magnitude {m}) at seq {seq}, causal {causal}, valid {valid}");
+        }
     }
 
     /// Query-chunked attention gives the same result as one chunk, for both masks. The chunk
