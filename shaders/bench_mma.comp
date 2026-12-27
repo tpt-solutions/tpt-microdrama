@@ -1,0 +1,40 @@
+#version 450
+// Microbenchmark: a long chain of 16x16x16 tensor-core multiply-adds per subgroup, with f16
+// inputs and either an f32 accumulator (default) or an f16 one (BENCH_F16ACC defined).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, binding = 0) writeonly buffer BufO { float outb[]; };
+layout(push_constant) uniform P { uint iters; } p;
+
+#ifdef BENCH_F16ACC
+shared float16_t sh[8 * 256];
+#define ACC float16_t
+#else
+shared float sh[8 * 256];
+#define ACC float
+#endif
+
+void main() {
+    uint sg = gl_LocalInvocationIndex / 32u;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a = coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>(float16_t(0.001));
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b = coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>(float16_t(0.002));
+    coopmat<ACC, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c0 = coopmat<ACC, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(ACC(0.0));
+    coopmat<ACC, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c1 = c0;
+    coopmat<ACC, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c2 = c0;
+    coopmat<ACC, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c3 = c0;
+    for (uint i = 0u; i < p.iters; ++i) {
+        c0 = coopMatMulAdd(a, b, c0);
+        c1 = coopMatMulAdd(a, b, c1);
+        c2 = coopMatMulAdd(a, b, c2);
+        c3 = coopMatMulAdd(a, b, c3);
+    }
+    coopMatStore(c0, sh, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(c1, sh, sg * 256u + 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(c2, sh, sg * 256u + 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(c3, sh, sg * 256u + 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    outb[gl_GlobalInvocationID.x] = float(sh[sg * 256u + (gl_LocalInvocationIndex % 32u)]);
+}

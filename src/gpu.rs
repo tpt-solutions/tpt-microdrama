@@ -1104,6 +1104,53 @@ mod tests {
         println!("attention, scalar chunked: {:.2} s", t0.elapsed().as_secs_f64());
     }
 
+    /// One self-attention call at the Wan DiT's phone-clip length (19320 tokens, 12 heads, hd 128).
+    /// `cargo test --release wan_attention_timing -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn wan_attention_timing() {
+        let Some((g, ops)) = open() else { return };
+        let (seq, nh, hd) = (19320usize, 12usize, 128usize);
+        let q = g.upload_f32(&values(seq * nh * hd, 1)).unwrap();
+        let k = g.upload_f32(&values(seq * nh * hd, 2)).unwrap();
+        let v = g.upload_f32(&values(seq * nh * hd, 3)).unwrap();
+        for round in 0..2 {
+            let t0 = std::time::Instant::now();
+            g.free(ops.attention_valid(&g, &q, &k, &v, (seq, nh, nh, hd), false, seq).unwrap());
+            let secs = t0.elapsed().as_secs_f64();
+            let flops = 4.0 * (seq as f64) * (seq as f64) * (nh * hd) as f64;
+            println!("round {round}: attention {seq} tokens: {secs:.3} s, {:.2} TFLOP/s", flops / secs / 1e12);
+        }
+    }
+
+    /// Tensor-core multiply rate with f32 and with f16 accumulators, in a loop with no memory
+    /// traffic. `cargo test --release mma_accumulator_rate -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn mma_accumulator_rate() {
+        let Some((g, _ops)) = open() else { return };
+        if !g.coopmat {
+            return;
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders");
+        let groups = 256u32;
+        let iters = 20000u32;
+        let flops = 2.0 * 16.0 * 16.0 * 16.0 * 4.0 * iters as f64 * 8.0 * groups as f64;
+        for name in ["bench_mma_f32.spv", "bench_mma_f16.spv"] {
+            let bytes = std::fs::read(dir.join(name)).unwrap();
+            let kernel = g.kernel(&bytes, 1, 4).unwrap();
+            let out = g.alloc_f32(256 * groups as usize).unwrap();
+            let push = iters.to_le_bytes();
+            g.dispatch(&kernel, &[&out], &push, [groups, 1, 1]).unwrap();
+            let t0 = std::time::Instant::now();
+            g.dispatch(&kernel, &[&out], &push, [groups, 1, 1]).unwrap();
+            let secs = t0.elapsed().as_secs_f64();
+            println!("{name}: {:.2} TFLOP/s", flops / secs / 1e12);
+            g.free(out);
+            kernel.destroy(&g);
+        }
+    }
+
     /// The tensor-core 3x3 convolution matches a direct CPU convolution: odd image size
     /// (partial pixel block, border taps), a bias, and weights rounded to bf16.
     #[test]
