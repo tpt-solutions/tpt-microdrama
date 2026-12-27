@@ -1,0 +1,21 @@
+#version 450
+// Nearest-neighbour 2x upsampling of the spatial dimensions of a [C][T][H][W] activation.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufX { float xin[]; };
+layout(std430, binding = 1) writeonly buffer BufY { float yout[]; };
+
+layout(push_constant) uniform P { uint ct; uint h; uint w; } p;  // ct = C * T
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    uint wo = 2u * p.w;
+    uint ho = 2u * p.h;
+    uint total = p.ct * ho * wo;
+    if (id >= total) return;
+    uint xo = id % wo;
+    uint r = id / wo;
+    uint yo = r % ho;
+    uint ct = r / ho;
+    yout[id] = xin[(ct * p.h + yo / 2u) * p.w + xo / 2u];
+}

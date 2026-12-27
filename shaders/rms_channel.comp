@@ -1,0 +1,24 @@
+#version 450
+// Wan's channel RMS norm: each column (one t, h, w position) is divided by its L2 norm over
+// channels, times sqrt(C), times the per-channel gamma. Layout [C][N], N = T*H*W.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufX { float xin[]; };
+layout(std430, binding = 1) readonly buffer BufG { float gamma[]; };
+layout(std430, binding = 2) writeonly buffer BufY { float yout[]; };
+
+layout(push_constant) uniform P { uint c; uint n; } p;
+
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    if (col >= p.n) return;
+    float ss = 0.0;
+    for (uint ch = 0u; ch < p.c; ++ch) {
+        float v = xin[ch * p.n + col];
+        ss += v * v;
+    }
+    float scale = sqrt(float(p.c)) / max(sqrt(ss), 1e-12);
+    for (uint ch = 0u; ch < p.c; ++ch) {
+        yout[ch * p.n + col] = xin[ch * p.n + col] * scale * gamma[ch];
+    }
+}
