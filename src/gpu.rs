@@ -1123,6 +1123,40 @@ mod tests {
         }
     }
 
+    /// Ablation timing of the fused attention kernel at the DiT shape. Each variant in
+    /// `shaders/prof/` skips one part of the work, so the time it saves is that part's cost.
+    /// `cargo test --release attention_ablation -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn attention_ablation() {
+        let Some((g, _ops)) = open() else { return };
+        if !g.coopmat {
+            return;
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders").join("prof");
+        let (seq, nh, hd) = (19320usize, 12usize, 128usize);
+        let q = g.upload_f32(&values(seq * nh * hd, 1)).unwrap();
+        let k = g.upload_f32(&values(seq * nh * hd, 2)).unwrap();
+        let v = g.upload_f32(&values(seq * nh * hd, 3)).unwrap();
+        for name in ["BASE", "NO_GATHER", "NO_EXP", "NO_PV", "NO_SCORE", "SKELETON"] {
+            let bytes = std::fs::read(dir.join(format!("{name}.spv"))).unwrap();
+            let kernel = g.kernel(&bytes, 4, 24).unwrap();
+            let out = g.alloc_f32(seq * nh * hd).unwrap();
+            let mut push = Vec::new();
+            for v in [seq as u32, nh as u32, nh as u32, seq as u32, 0u32] {
+                push.extend_from_slice(&v.to_le_bytes());
+            }
+            push.extend_from_slice(&(1.0 / (hd as f32).sqrt()).to_le_bytes());
+            let groups = [seq.div_ceil(64) as u32, nh as u32, 1];
+            g.dispatch(&kernel, &[&q, &k, &v, &out], &push, groups).unwrap();
+            let t0 = std::time::Instant::now();
+            g.dispatch(&kernel, &[&q, &k, &v, &out], &push, groups).unwrap();
+            println!("{name:>10}: {:.3} s per layer", t0.elapsed().as_secs_f64());
+            g.free(out);
+            kernel.destroy(&g);
+        }
+    }
+
     /// Tensor-core multiply rate with f32 and with f16 accumulators, in a loop with no memory
     /// traffic. `cargo test --release mma_accumulator_rate -- --ignored --nocapture`
     #[test]
