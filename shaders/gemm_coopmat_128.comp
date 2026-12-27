@@ -19,9 +19,10 @@ layout(push_constant) uniform Dims { uint m; uint n; uint k; } dims;
 const uint BM = 128u;
 const uint BN = 128u;
 const uint BK = 64u;
+const uint LD = BK + 8u; // padded row stride, halves: 144 bytes, so 16 rows fall on different banks
 
-shared float16_t As[BM * BK]; // 128 rows x 64 k, row-major, 16 KB
-shared float16_t Bs[BN * BK]; // 128 output columns x 64 k, k contiguous, 16 KB
+shared float16_t As[BM * LD]; // 128 rows x 64 k, row-major, 16 KB
+shared float16_t Bs[BN * LD]; // 128 output columns x 64 k, k contiguous, 16 KB
 shared float Cs[8 * 256];     // per-subgroup 16x16 staging for the store, 8 KB
 
 
@@ -54,10 +55,10 @@ void main() {
             if (row < dims.m) {
                 x = a4[(row * dims.k + kk + col) / 4u];
             }
-            As[ra * BK + col] = float16_t(x.x);
-            As[ra * BK + col + 1u] = float16_t(x.y);
-            As[ra * BK + col + 2u] = float16_t(x.z);
-            As[ra * BK + col + 3u] = float16_t(x.w);
+            As[ra * LD + col] = float16_t(x.x);
+            As[ra * LD + col + 1u] = float16_t(x.y);
+            As[ra * LD + col + 2u] = float16_t(x.z);
+            As[ra * LD + col + 3u] = float16_t(x.w);
         }
         // W: 128 columns x 64 k = 4096 bf16 pairs along k, 16 per thread.
         for (uint i = 0u; i < 16u; ++i) {
@@ -65,24 +66,24 @@ void main() {
             uint nb = p / 32u;
             uint kb = (p % 32u) * 2u;
             uint word = w[((tileCol + nb) * dims.k + kk + kb) / 2u];
-            Bs[nb * BK + kb] = float16_t(uintBitsToFloat((word & 0xffffu) << 16u));
-            Bs[nb * BK + kb + 1u] = float16_t(uintBitsToFloat(word & 0xffff0000u));
+            Bs[nb * LD + kb] = float16_t(uintBitsToFloat((word & 0xffffu) << 16u));
+            Bs[nb * LD + kb + 1u] = float16_t(uintBitsToFloat(word & 0xffff0000u));
         }
         barrier();
 
         for (uint ks = 0u; ks < BK; ks += 16u) {
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
-            coopMatLoad(a0, As, (sgRow + 0u) * BK + ks, BK, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(a1, As, (sgRow + 16u) * BK + ks, BK, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a0, As, (sgRow + 0u) * LD + ks, LD, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1, As, (sgRow + 16u) * LD + ks, LD, gl_CooperativeMatrixLayoutRowMajor);
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
-            coopMatLoad(b0, Bs, (sgCol + 0u) * BK + ks, BK, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b0, Bs, (sgCol + 0u) * LD + ks, LD, gl_CooperativeMatrixLayoutColumnMajor);
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b1;
-            coopMatLoad(b1, Bs, (sgCol + 16u) * BK + ks, BK, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, Bs, (sgCol + 16u) * LD + ks, LD, gl_CooperativeMatrixLayoutColumnMajor);
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b2;
-            coopMatLoad(b2, Bs, (sgCol + 32u) * BK + ks, BK, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b2, Bs, (sgCol + 32u) * LD + ks, LD, gl_CooperativeMatrixLayoutColumnMajor);
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b3;
-            coopMatLoad(b3, Bs, (sgCol + 48u) * BK + ks, BK, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b3, Bs, (sgCol + 48u) * LD + ks, LD, gl_CooperativeMatrixLayoutColumnMajor);
             acc00 = coopMatMulAdd(a0, b0, acc00);
             acc01 = coopMatMulAdd(a0, b1, acc01);
             acc02 = coopMatMulAdd(a0, b2, acc02);
