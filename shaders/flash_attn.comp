@@ -35,9 +35,10 @@ const uint HD = 128u;
 // Padded row strides, so the 16 rows a warp reads at once fall on different shared-memory banks.
 const uint SS_LD = 33u; // scores and staging, floats
 const uint PS_LD = 34u; // probabilities, halves (an odd word stride)
+const uint KS_LD = 136u; // padded key-row stride, halves: the score loads read K column-major
 
 shared float16_t Qs[BQ * HD];  // 16 KB
-shared float16_t Ks[BKV * HD]; // 8 KB, key rows
+shared float16_t Ks[BKV * KS_LD]; // 8.5 KB, key rows
 shared float16_t Vs[BKV * HD]; // 8 KB, key rows
 shared float Ss[BQ * SS_LD];     // 8.4 KB, scores of the current tile; later the accumulator and output staging
 shared float16_t Ps[BQ * PS_LD]; // 4.3 KB, unnormalised probabilities of the current tile
@@ -71,8 +72,9 @@ void gather(uint kb, uint kvh, uint t, bool isK, out vec4 r[8]) {
 void store_k(uint t, vec4 r[8]) {
     for (uint i = 0u; i < 8u; ++i) {
         uint e = (t + i * 128u) * 4u;
-        Ks[e] = float16_t(r[i].x); Ks[e + 1u] = float16_t(r[i].y);
-        Ks[e + 2u] = float16_t(r[i].z); Ks[e + 3u] = float16_t(r[i].w);
+        uint o = (e / HD) * KS_LD + e % HD;
+        Ks[o] = float16_t(r[i].x); Ks[o + 1u] = float16_t(r[i].y);
+        Ks[o + 2u] = float16_t(r[i].z); Ks[o + 3u] = float16_t(r[i].w);
     }
 }
 
@@ -93,10 +95,10 @@ void scores(uint sg) {
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b1;
-        // A = Q rows (row-major). B(d, j) = K[j][d] lives at Ks[j * HD + d], column-major.
+        // A = Q rows (row-major). B(d, j) = K[j][d] lives at Ks[j * KS_LD + d], column-major.
         coopMatLoad(a, Qs, (sg * 16u) * HD + kd, HD, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(b0, Ks, kd, HD, gl_CooperativeMatrixLayoutColumnMajor);
-        coopMatLoad(b1, Ks, 16u * HD + kd, HD, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b0, Ks, kd, KS_LD, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b1, Ks, 16u * KS_LD + kd, KS_LD, gl_CooperativeMatrixLayoutColumnMajor);
         s0 = coopMatMulAdd(a, b0, s0);
         s1 = coopMatMulAdd(a, b1, s1);
     }
