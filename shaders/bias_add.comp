@@ -1,0 +1,16 @@
+#version 450
+// y[r][c] += bias[c] for a [rows][n] matrix, in place: a linear layer's bias.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer BufY { float y[]; };
+layout(std430, binding = 1) readonly buffer BufB { float bias[]; };
+
+layout(push_constant) uniform P { uint total; uint n; } p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.total) {
+        return;
+    }
+    y[i] += bias[i % p.n];
+}
