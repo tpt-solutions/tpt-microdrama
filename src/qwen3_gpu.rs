@@ -6,14 +6,39 @@
 //! and the activations are a few MB for a prompt of tens of tokens. The host
 //! does the embedding lookup; everything after it runs on the GPU.
 
-use crate::error::Result;
+use std::sync::mpsc::Receiver;
+
+use crate::error::{Error, Result};
 use crate::gpu::{Buf, Gpu, Ops};
 use crate::qwen3::{Config, Weights};
 
-/// Uploads one projection weight as raw bf16. The GEMM kernel widens it on the device.
-fn load_bf16(gpu: &Gpu, weights: &Weights, name: &str) -> Result<Buf> {
-    let (bytes, _) = weights.bf16_bytes(name)?;
-    gpu.upload_bytes(&bytes)
+/// One bf16 weight read ahead of use: its name and its raw bytes.
+type Fed = (String, Result<Vec<u8>>);
+
+/// Uploads one projection weight as raw bf16, taken from the reader thread's queue.
+/// The GEMM kernel widens it on the device.
+fn load_bf16(gpu: &Gpu, feed: &Receiver<Fed>, name: &str) -> Result<Buf> {
+    let (got, bytes) = feed
+        .recv()
+        .map_err(|_| Error::Model("weight reader stopped before the forward pass finished".into()))?;
+    if got != name {
+        return Err(Error::Model(format!("weight order mismatch: expected {name}, reader sent {got}")));
+    }
+    gpu.upload_bytes(&bytes?)
+}
+
+/// The projection weights in the order [`block`] loads them, for `blocks` layers.
+fn bf16_sequence(blocks: usize) -> Vec<String> {
+    let mut v = Vec::with_capacity(blocks * 7);
+    for l in 0..blocks {
+        for suffix in [
+            "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+            "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
+        ] {
+            v.push(format!("model.layers.{l}.{suffix}.weight"));
+        }
+    }
+    v
 }
 
 /// Uploads one named weight as f32.
@@ -24,6 +49,9 @@ fn load(gpu: &Gpu, weights: &Weights, name: &str) -> Result<Buf> {
 
 /// Hidden states at the requested layer indices, computed on the GPU. Same
 /// meaning as [`crate::qwen3::hidden_states`]: index `k` is the input to layer `k`.
+///
+/// A reader thread reads the projection weights ahead of use, in the order the
+/// layers need them, so file reads overlap the GPU work.
 pub fn hidden_states(
     gpu: &Gpu,
     ops: &Ops,
@@ -32,9 +60,40 @@ pub fn hidden_states(
     tokens: &[u32],
     layers: &[usize],
 ) -> Result<Vec<Vec<f32>>> {
+    let max_layer = layers.iter().copied().max().unwrap_or(0);
+    // Blocks that run: layers 0..max_layer. The block at max_layer would only
+    // produce an output nothing reads, so it is skipped.
+    let blocks = max_layer.min(cfg.num_hidden_layers);
+    let names = bf16_sequence(blocks);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Fed>(3);
+    std::thread::scope(move |s| {
+        s.spawn(move || {
+            for name in names {
+                let bytes = weights.bf16_bytes(&name).map(|(b, _)| b);
+                if tx.send((name, bytes)).is_err() {
+                    break; // the consumer stopped early
+                }
+            }
+        });
+        let result = run(gpu, ops, weights, cfg, tokens, layers, &rx);
+        drop(rx);
+        result
+    })
+}
+
+fn run(
+    gpu: &Gpu,
+    ops: &Ops,
+    weights: &Weights,
+    cfg: &Config,
+    tokens: &[u32],
+    layers: &[usize],
+    feed: &Receiver<Fed>,
+) -> Result<Vec<Vec<f32>>> {
     let h = cfg.hidden_size;
     let seq = tokens.len();
     let max_layer = layers.iter().copied().max().unwrap_or(0);
+    let blocks = max_layer.min(cfg.num_hidden_layers);
 
     // Host-side embedding gather, then one upload.
     let (embed, embed_shape) = weights.f32("model.embed_tokens.weight")?;
@@ -56,8 +115,8 @@ pub fn hidden_states(
                 saved[slot] = Some(gpu.download_f32(&x, seq * h)?);
             }
         }
-        if l < cfg.num_hidden_layers {
-            x = block(gpu, ops, weights, cfg, l, x, seq)?;
+        if l < blocks {
+            x = block(gpu, ops, weights, feed, cfg, l, x, seq)?;
         }
     }
     gpu.free(x);
@@ -67,7 +126,17 @@ pub fn hidden_states(
 /// One decoder layer. Takes the residual stream and returns it updated in place.
 /// On error the buffers in flight are not freed; the caller is expected to
 /// abandon the whole pass, so this is a leak only on a failure path.
-fn block(gpu: &Gpu, ops: &Ops, weights: &Weights, c: &Config, l: usize, x: Buf, seq: usize) -> Result<Buf> {
+#[allow(clippy::too_many_arguments)]
+fn block(
+    gpu: &Gpu,
+    ops: &Ops,
+    weights: &Weights,
+    feed: &Receiver<Fed>,
+    c: &Config,
+    l: usize,
+    x: Buf,
+    seq: usize,
+) -> Result<Buf> {
     let h = c.hidden_size;
     let hd = c.head_dim;
     let nh = c.num_attention_heads;
@@ -81,13 +150,13 @@ fn block(gpu: &Gpu, ops: &Ops, weights: &Weights, c: &Config, l: usize, x: Buf, 
     let hn = ops.rmsnorm(gpu, &x, seq, h, &ln1, c.rms_norm_eps)?;
     gpu.free(ln1);
 
-    let wq = load_bf16(gpu, weights, &name("self_attn.q_proj.weight"))?;
+    let wq = load_bf16(gpu, feed, &name("self_attn.q_proj.weight"))?;
     let q = ops.gemm(gpu, &hn, seq, &wq, nh * hd, h)?;
     gpu.free(wq);
-    let wk = load_bf16(gpu, weights, &name("self_attn.k_proj.weight"))?;
+    let wk = load_bf16(gpu, feed, &name("self_attn.k_proj.weight"))?;
     let k = ops.gemm(gpu, &hn, seq, &wk, nkv * hd, h)?;
     gpu.free(wk);
-    let wv = load_bf16(gpu, weights, &name("self_attn.v_proj.weight"))?;
+    let wv = load_bf16(gpu, feed, &name("self_attn.v_proj.weight"))?;
     let v = ops.gemm(gpu, &hn, seq, &wv, nkv * hd, h)?;
     gpu.free(wv);
     gpu.free(hn);
@@ -110,7 +179,7 @@ fn block(gpu: &Gpu, ops: &Ops, weights: &Weights, c: &Config, l: usize, x: Buf, 
     gpu.free(v);
 
     // Output projection and residual add.
-    let wo = load_bf16(gpu, weights, &name("self_attn.o_proj.weight"))?;
+    let wo = load_bf16(gpu, feed, &name("self_attn.o_proj.weight"))?;
     let o = ops.gemm(gpu, &attn, seq, &wo, h, nh * hd)?;
     gpu.free(wo);
     gpu.free(attn);
@@ -121,16 +190,16 @@ fn block(gpu: &Gpu, ops: &Ops, weights: &Weights, c: &Config, l: usize, x: Buf, 
     let ln2 = load(gpu, weights, &name("post_attention_layernorm.weight"))?;
     let hn2 = ops.rmsnorm(gpu, &x, seq, h, &ln2, c.rms_norm_eps)?;
     gpu.free(ln2);
-    let wg = load_bf16(gpu, weights, &name("mlp.gate_proj.weight"))?;
+    let wg = load_bf16(gpu, feed, &name("mlp.gate_proj.weight"))?;
     let gate = ops.gemm(gpu, &hn2, seq, &wg, inter, h)?;
     gpu.free(wg);
-    let wu = load_bf16(gpu, weights, &name("mlp.up_proj.weight"))?;
+    let wu = load_bf16(gpu, feed, &name("mlp.up_proj.weight"))?;
     let up = ops.gemm(gpu, &hn2, seq, &wu, inter, h)?;
     gpu.free(wu);
     gpu.free(hn2);
     ops.silu_mul(gpu, &gate, &up, seq * inter)?;
     gpu.free(up);
-    let wd = load_bf16(gpu, weights, &name("mlp.down_proj.weight"))?;
+    let wd = load_bf16(gpu, feed, &name("mlp.down_proj.weight"))?;
     let down = ops.gemm(gpu, &gate, seq, &wd, h, inter)?;
     gpu.free(wd);
     gpu.free(gate);

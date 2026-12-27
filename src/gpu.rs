@@ -10,12 +10,13 @@
 use std::ffi::{CStr, CString};
 use std::io::Cursor;
 
-use ash::{vk, Device, Entry, Instance};
+use ash::{khr, vk, Device, Entry, Instance};
 
 use crate::error::{Error, Result};
 
 /// The compiled kernels, embedded at build time.
 const GEMM: &[u8] = include_bytes!("../shaders/gemm.spv");
+const GEMM_COOPMAT: &[u8] = include_bytes!("../shaders/gemm_coopmat.spv");
 const RMSNORM: &[u8] = include_bytes!("../shaders/rmsnorm.spv");
 const ROPE: &[u8] = include_bytes!("../shaders/rope.spv");
 const BMM: &[u8] = include_bytes!("../shaders/bmm.spv");
@@ -60,6 +61,8 @@ pub struct Gpu {
     desc_pool: vk::DescriptorPool,
     /// Name of the chosen device, for logs.
     pub device_name: String,
+    /// True when the tensor-core GEMM can run here (see `cooperative_matrix_supported`).
+    pub coopmat: bool,
 }
 
 impl Gpu {
@@ -99,12 +102,39 @@ impl Gpu {
                 .to_string_lossy()
                 .into_owned();
 
+            // Tensor-core GEMM needs a 32-lane subgroup, the cooperative-matrix
+            // extension and feature, float16, and the Vulkan memory model. If any
+            // is missing the scalar kernels are used.
+            let coop = cooperative_matrix_supported(&instance, pd);
+
             let qci = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(qf)
                 .queue_priorities(&[1.0])];
-            let device = instance
-                .create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qci), None)
-                .map_err(|e| vk_err("create_device", e))?;
+            let device = if coop {
+                let exts = [khr::cooperative_matrix::NAME.as_ptr()];
+                let mut vk12_on = vk::PhysicalDeviceVulkan12Features::default()
+                    .shader_float16(true)
+                    .vulkan_memory_model(true)
+                    .vulkan_memory_model_device_scope(true);
+                let mut coop_on = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+                let mut f2 = vk::PhysicalDeviceFeatures2::default()
+                    .push_next(&mut vk12_on)
+                    .push_next(&mut coop_on);
+                instance
+                    .create_device(
+                        pd,
+                        &vk::DeviceCreateInfo::default()
+                            .queue_create_infos(&qci)
+                            .enabled_extension_names(&exts)
+                            .push_next(&mut f2),
+                        None,
+                    )
+                    .map_err(|e| vk_err("create_device", e))?
+            } else {
+                instance
+                    .create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qci), None)
+                    .map_err(|e| vk_err("create_device", e))?
+            };
             let queue = device.get_device_queue(qf, 0);
             let mem = instance.get_physical_device_memory_properties(pd);
             let cmd_pool = device
@@ -133,6 +163,7 @@ impl Gpu {
                 cmd_pool,
                 desc_pool,
                 device_name,
+                coopmat: coop,
             })
         }
     }
@@ -434,6 +465,8 @@ impl View {
 /// The compute kernels the transformer forward passes need.
 pub struct Ops {
     gemm: Kernel,
+    /// Tensor-core GEMM, present only on devices that support it.
+    gemm_coopmat: Option<Kernel>,
     rmsnorm: Kernel,
     rope: Kernel,
     bmm: Kernel,
@@ -481,6 +514,7 @@ impl Ops {
     pub fn new(gpu: &Gpu) -> Result<Ops> {
         Ok(Ops {
             gemm: gpu.kernel(GEMM, 3, 12)?,
+            gemm_coopmat: if gpu.coopmat { Some(gpu.kernel(GEMM_COOPMAT, 3, 12)?) } else { None },
             rmsnorm: gpu.kernel(RMSNORM, 3, 8)?,
             rope: gpu.kernel(ROPE, 1, 16)?,
             bmm: gpu.kernel(BMM, 3, 56)?,
@@ -498,6 +532,9 @@ impl Ops {
     /// Frees every kernel.
     pub fn destroy(self, gpu: &Gpu) {
         self.gemm.destroy(gpu);
+        if let Some(k) = self.gemm_coopmat {
+            k.destroy(gpu);
+        }
         self.rmsnorm.destroy(gpu);
         self.rope.destroy(gpu);
         self.bmm.destroy(gpu);
@@ -514,6 +551,14 @@ impl Ops {
     /// `C[rows, out] = A[rows, in] * W[out, in]^T`, where W is raw bf16 (see [`Gpu::upload_bytes`]).
     pub fn gemm(&self, gpu: &Gpu, a: &Buf, rows: usize, w: &Buf, out: usize, inp: usize) -> Result<Buf> {
         let c = gpu.alloc_f32(rows * out)?;
+        // Tensor cores when the shape tiles evenly into 64x64 blocks with k in steps of 16.
+        if let Some(k) = &self.gemm_coopmat {
+            if rows % 64 == 0 && out % 64 == 0 && inp % 16 == 0 {
+                let push = words(&[rows as u32, out as u32, inp as u32]);
+                gpu.dispatch(k, &[a, w, &c], &push, [(out / 64) as u32, (rows / 64) as u32, 1])?;
+                return Ok(c);
+            }
+        }
         let push = words(&[rows as u32, out as u32, inp as u32]);
         gpu.dispatch(
             &self.gemm,
@@ -688,6 +733,40 @@ impl Drop for Gpu {
     }
 }
 
+/// Whether this device can run the tensor-core GEMM: a 32-lane subgroup, the
+/// `VK_KHR_cooperative_matrix` extension with its feature, `shaderFloat16`, and
+/// the Vulkan memory model.
+fn cooperative_matrix_supported(instance: &Instance, pd: vk::PhysicalDevice) -> bool {
+    unsafe {
+        let mut vk11p = vk::PhysicalDeviceVulkan11Properties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut vk11p);
+        instance.get_physical_device_properties2(pd, &mut p2);
+        if vk11p.subgroup_size != 32 {
+            return false;
+        }
+
+        let exts = match instance.enumerate_device_extension_properties(pd) {
+            Ok(e) => e,
+            Err(_) => return false,
+        };
+        let has_ext = exts.iter().any(|e| {
+            CStr::from_ptr(e.extension_name.as_ptr()) == khr::cooperative_matrix::NAME
+        });
+        if !has_ext {
+            return false;
+        }
+
+        let mut vk12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut coop = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut vk12).push_next(&mut coop);
+        instance.get_physical_device_features2(pd, &mut f2);
+        vk12.shader_float16 == vk::TRUE
+            && vk12.vulkan_memory_model == vk::TRUE
+            && vk12.vulkan_memory_model_device_scope == vk::TRUE
+            && coop.cooperative_matrix == vk::TRUE
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,6 +827,32 @@ mod tests {
         let got = g.download_f32(&yb, rows * out).unwrap();
         let want = qwen3::linear(&x, rows, &w, out, inp);
         assert_close("gemm", &got, &want);
+    }
+
+    /// The tensor-core path, on a shape it accepts (multiples of 64 and 16). Activations
+    /// are rounded to f16 in the kernel, so the tolerance is looser than the scalar test.
+    #[test]
+    fn gemm_coopmat_matches_cpu_linear() {
+        let Some((g, ops)) = open() else { return };
+        if !g.coopmat {
+            eprintln!("skipped: no cooperative-matrix support on this device");
+            return;
+        }
+        let (rows, out, inp) = (128, 192, 256);
+        let x = values(rows * inp, 31);
+        let w: Vec<f32> = values(out * inp, 32)
+            .into_iter()
+            .map(|v| f32::from_bits(v.to_bits() & 0xffff_0000))
+            .collect();
+        let raw: Vec<u8> = w.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect();
+        let xb = g.upload_f32(&x).unwrap();
+        let wb = g.upload_bytes(&raw).unwrap();
+        let yb = ops.gemm(&g, &xb, rows, &wb, out, inp).unwrap();
+        let got = g.download_f32(&yb, rows * out).unwrap();
+        let want = qwen3::linear(&x, rows, &w, out, inp);
+        let (d, m) = max_diff(&got, &want);
+        println!("coopmat gemm: max diff {d:.2e} against magnitude {m:.2}");
+        assert!(d <= 3e-3 * m.max(1.0), "gemm_coopmat: max diff {d} against magnitude {m}");
     }
 
     #[test]
@@ -850,3 +955,4 @@ mod tests {
         assert_close("add", &got, &want);
     }
 }
+

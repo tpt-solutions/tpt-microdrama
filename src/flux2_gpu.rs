@@ -32,6 +32,8 @@ struct Ctx<'a> {
     gpu: &'a Gpu,
     ops: &'a Ops,
     header: &'a Header,
+    /// Bf16 weights from the reader thread, in forward-pass order.
+    feed: &'a std::sync::mpsc::Receiver<Fed>,
     /// Inner width: heads times head dimension.
     h: usize,
     nh: usize,
@@ -47,13 +49,81 @@ struct Rope {
     sin: Buf,
 }
 
+/// One bf16 weight read ahead of use: its name and its raw bytes.
+type Fed = (String, Result<Vec<u8>>);
+
 /// Runs the transformer once and returns the predicted output, `[img_tokens, in_channels]`.
+///
+/// A reader thread reads the bf16 weights ahead of use, in the order the forward
+/// pass needs them, through a bounded queue. The GPU work then overlaps the file
+/// reads. The queue holds at most a few weights, so read-ahead memory stays small.
 pub fn forward(gpu: &Gpu, ops: &Ops, header: &Header, cfg: &TransformerConfig, inp: &Inputs) -> Result<Vec<f32>> {
+    let names = bf16_sequence(cfg);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Fed>(3);
+    std::thread::scope(move |s| {
+        s.spawn(move || {
+            for name in names {
+                let bytes = read_bf16(header, &name);
+                if tx.send((name, bytes)).is_err() {
+                    break; // the consumer stopped early
+                }
+            }
+        });
+        let result = run(gpu, ops, header, cfg, inp, &rx);
+        drop(rx);
+        result
+    })
+}
+
+/// The bf16 weights in the order [`run`] loads them. [`bf16_buf`] checks each one
+/// against this order, so any drift between the two shows up as an error.
+fn bf16_sequence(cfg: &TransformerConfig) -> Vec<String> {
+    let mut v: Vec<String> = [
+        "double_stream_modulation_img.linear.weight",
+        "double_stream_modulation_txt.linear.weight",
+        "single_stream_modulation.linear.weight",
+        "norm_out.linear.weight",
+        "x_embedder.weight",
+        "context_embedder.weight",
+    ]
+    .map(String::from)
+    .to_vec();
+    for b in 0..cfg.num_layers {
+        let p = format!("transformer_blocks.{b}");
+        for name in [
+            "attn.to_q", "attn.to_k", "attn.to_v", "attn.add_q_proj", "attn.add_k_proj",
+            "attn.add_v_proj", "attn.to_out.0", "attn.to_add_out",
+        ] {
+            v.push(format!("{p}.{name}.weight"));
+        }
+        for ff in ["ff", "ff_context"] {
+            v.push(format!("{p}.{ff}.linear_in.weight"));
+            v.push(format!("{p}.{ff}.linear_out.weight"));
+        }
+    }
+    for b in 0..cfg.num_single_layers {
+        let p = format!("single_transformer_blocks.{b}");
+        v.push(format!("{p}.attn.to_qkv_mlp_proj.weight"));
+        v.push(format!("{p}.attn.to_out.weight"));
+    }
+    v.push("proj_out.weight".into());
+    v
+}
+
+fn run(
+    gpu: &Gpu,
+    ops: &Ops,
+    header: &Header,
+    cfg: &TransformerConfig,
+    inp: &Inputs,
+    feed: &std::sync::mpsc::Receiver<Fed>,
+) -> Result<Vec<f32>> {
     let h = cfg.inner_dim();
     let ctx = Ctx {
         gpu,
         ops,
         header,
+        feed,
         h,
         nh: cfg.num_attention_heads,
         hd: cfg.attention_head_dim,
@@ -378,11 +448,23 @@ fn vec_slice(c: &Ctx, src: &Buf, total: usize, start: usize, len: usize) -> Resu
 
 /// Uploads a bf16 tensor's raw bytes. The caller frees the buffer.
 fn bf16_buf(c: &Ctx, name: &str) -> Result<Buf> {
-    let (info, bytes) = read_tensor(c.header, name)?;
+    let (got, bytes) = c
+        .feed
+        .recv()
+        .map_err(|_| Error::Model("weight reader stopped before the forward pass finished".into()))?;
+    if got != name {
+        return Err(Error::Model(format!("weight order mismatch: expected {name}, reader sent {got}")));
+    }
+    c.gpu.upload_bytes(&bytes?)
+}
+
+/// Reads a bf16 tensor's raw bytes from the file. Runs on the reader thread.
+fn read_bf16(header: &Header, name: &str) -> Result<Vec<u8>> {
+    let (info, bytes) = read_tensor(header, name)?;
     if info.dtype != Dtype::BF16 {
         return Err(Error::Model(format!("{name} is {:?}, expected BF16", info.dtype)));
     }
-    c.gpu.upload_bytes(&bytes)
+    Ok(bytes)
 }
 
 /// Uploads a bf16 tensor widened to f32 (used for the small RMSNorm weights).
