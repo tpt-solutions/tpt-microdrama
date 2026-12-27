@@ -70,6 +70,8 @@ pub struct Gpu {
     /// Bytes held by live buffers, and the most ever held at once.
     live_bytes: std::sync::atomic::AtomicU64,
     peak_bytes: std::sync::atomic::AtomicU64,
+    /// Host-visible staging buffer reused by `upload_bytes`; grows to the largest upload.
+    staging: std::sync::Mutex<Option<Buf>>,
 }
 
 impl Gpu {
@@ -173,6 +175,7 @@ impl Gpu {
                 coopmat: coop,
                 live_bytes: Default::default(),
                 peak_bytes: Default::default(),
+                staging: std::sync::Mutex::new(None),
             })
         }
     }
@@ -251,11 +254,27 @@ impl Gpu {
     /// The bytes are copied as they are; the kernel decides how to read them.
     pub fn upload_bytes(&self, data: &[u8]) -> Result<Buf> {
         let bytes = data.len() as u64;
-        let staging = self.alloc(
+        let dst = self.alloc(
             bytes,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )?;
+        // One staging buffer serves every upload: allocating and mapping a fresh one per
+        // weight cost several milliseconds each. The lock is held across the copy.
+        let mut slot = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_none_or(|s| s.bytes < bytes) {
+            if let Some(old) = slot.take() {
+                self.free(old);
+            }
+            *slot = Some(self.alloc(
+                bytes,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?);
+        }
+        let staging = slot.as_ref().expect("staging buffer was just ensured");
         unsafe {
             let p = self
                 .device
@@ -264,15 +283,7 @@ impl Gpu {
             std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
             self.device.unmap_memory(staging.memory);
         }
-        let dst = self.alloc(
-            bytes,
-            vk::BufferUsageFlags::STORAGE_BUFFER
-                | vk::BufferUsageFlags::TRANSFER_DST
-                | vk::BufferUsageFlags::TRANSFER_SRC,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        )?;
         self.copy(staging.buffer, dst.buffer, bytes)?;
-        self.free(staging);
         Ok(dst)
     }
 
@@ -840,6 +851,9 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            if let Some(b) = self.staging.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+                self.free(b);
+            }
             self.device.destroy_descriptor_pool(self.desc_pool, None);
             self.device.destroy_command_pool(self.cmd_pool, None);
             self.device.destroy_device(None);
