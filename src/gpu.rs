@@ -18,6 +18,7 @@ use crate::error::{Error, Result};
 const GEMM: &[u8] = include_bytes!("../shaders/gemm.spv");
 const GEMM_COOPMAT: &[u8] = include_bytes!("../shaders/gemm_coopmat.spv");
 const GEMM_COOPMAT_K64: &[u8] = include_bytes!("../shaders/gemm_coopmat_k64.spv");
+const GEMM_COOPMAT_128: &[u8] = include_bytes!("../shaders/gemm_coopmat_128.spv");
 const CONV3X3_COOPMAT: &[u8] = include_bytes!("../shaders/conv3x3_coopmat.spv");
 const RMSNORM: &[u8] = include_bytes!("../shaders/rmsnorm.spv");
 const ROPE: &[u8] = include_bytes!("../shaders/rope.spv");
@@ -506,6 +507,8 @@ pub struct Ops {
     gemm_coopmat: Option<Kernel>,
     /// Tensor-core GEMM staging 64 values of K per step; needs K and N multiples of 64.
     gemm_coopmat_k64: Option<Kernel>,
+    /// Tensor-core GEMM in 128x128 blocks; needs N a multiple of 128 and K of 64.
+    gemm_coopmat_128: Option<Kernel>,
     /// Implicit-GEMM 3x3 convolution on tensor cores, present only with cooperative matrices.
     conv3x3_coopmat: Option<Kernel>,
     rmsnorm: Kernel,
@@ -564,6 +567,7 @@ impl Ops {
             gemm: gpu.kernel(GEMM, 3, 12)?,
             gemm_coopmat: if gpu.coopmat { Some(gpu.kernel(GEMM_COOPMAT, 3, 12)?) } else { None },
             gemm_coopmat_k64: if gpu.coopmat { Some(gpu.kernel(GEMM_COOPMAT_K64, 3, 12)?) } else { None },
+            gemm_coopmat_128: if gpu.coopmat { Some(gpu.kernel(GEMM_COOPMAT_128, 3, 12)?) } else { None },
             conv3x3_coopmat: if gpu.coopmat { Some(gpu.kernel(CONV3X3_COOPMAT, 4, 16)?) } else { None },
             rmsnorm: gpu.kernel(RMSNORM, 3, 8)?,
             rope: gpu.kernel(ROPE, 1, 16)?,
@@ -590,6 +594,9 @@ impl Ops {
             k.destroy(gpu);
         }
         if let Some(k) = self.gemm_coopmat_k64 {
+            k.destroy(gpu);
+        }
+        if let Some(k) = self.gemm_coopmat_128 {
             k.destroy(gpu);
         }
         if let Some(k) = self.conv3x3_coopmat {
@@ -628,6 +635,13 @@ impl Ops {
         let c = gpu.alloc_f32(rows * out)?;
         // Tensor cores when out tiles into 64-column blocks and k is a multiple of 16. A
         // partial row block at the end is handled in the shader.
+        if let Some(k) = &self.gemm_coopmat_128 {
+            if out % 128 == 0 && inp % 64 == 0 {
+                let push = words(&[rows as u32, out as u32, inp as u32]);
+                gpu.dispatch(k, &[a, w, &c], &push, [(out / 128) as u32, rows.div_ceil(128) as u32, 1])?;
+                return Ok(c);
+            }
+        }
         if let Some(k) = &self.gemm_coopmat_k64 {
             if out % 64 == 0 && inp % 64 == 0 {
                 let push = words(&[rows as u32, out as u32, inp as u32]);
@@ -984,8 +998,8 @@ mod tests {
         // 128 rows is two full blocks; 75 and 200 leave partial blocks, the case the
         // 8672-token image sequence needs.
         // K of 256 takes the 64-wide kernel; K of 240 (a multiple of 16 only) takes the 16-wide one.
-        for (rows, inp) in [(128usize, 256usize), (75, 256), (200, 256), (75, 240)] {
-            let out = 192;
+        // N of 256 takes the 128-wide kernel, N of 192 the 64-wide one.
+        for (rows, out, inp) in [(128usize, 192usize, 256usize), (75, 192, 256), (200, 192, 256), (75, 192, 240), (75, 256, 256), (200, 256, 256), (300, 256, 128)] {
             let x = values(rows * inp, 31);
             let w: Vec<f32> = values(out * inp, 32)
                 .into_iter()
@@ -998,8 +1012,8 @@ mod tests {
             let got = g.download_f32(&yb, rows * out).unwrap();
             let want = qwen3::linear(&x, rows, &w, out, inp);
             let (d, m) = max_diff(&got, &want);
-            println!("coopmat gemm, {rows} rows, k {inp}: max diff {d:.2e} against magnitude {m:.2}");
-            assert!(d <= 3e-3 * m.max(1.0), "gemm_coopmat at {rows} rows, k {inp}: max diff {d} against magnitude {m}");
+            println!("coopmat gemm, {rows} rows, n {out}, k {inp}: max diff {d:.2e} against magnitude {m:.2}");
+            assert!(d <= 3e-3 * m.max(1.0), "gemm_coopmat at {rows} rows, n {out}, k {inp}: max diff {d} against magnitude {m}");
         }
     }
 
