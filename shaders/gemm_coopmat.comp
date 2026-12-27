@@ -3,7 +3,9 @@
 // A is f32 (activations) and is rounded to f16 while staging; W is raw bf16 (two
 // values per word, low half first), widened to f16 while staging. Accumulation is
 // f32, and C is f32. One workgroup (four 32-lane subgroups) computes a 64x64 block.
-// Requires M, N multiples of 64, K a multiple of 16, and subgroup size 32.
+// Requires N a multiple of 64 and K a multiple of 16, and subgroup size 32. M can be
+// any size: rows past M are loaded as zero and not stored (a 8672-row sequence is
+// 135 full blocks and a 32-row tail).
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -22,6 +24,7 @@ const uint BK = 16u;
 
 shared float16_t As[BM * BK]; // 64 rows x 16 cols, row-major
 shared float16_t Bs[BK * BN]; // 16 k-rows x 64 output columns, row-major
+shared float Cs[BM * BN];     // the 64x64 result, staged so the store can check bounds
 
 float16_t bf16_at(uint e) {
     uint word = w[e >> 1u];
@@ -50,7 +53,7 @@ void main() {
             uint idx = t + i * 128u;
             uint ra = idx / BK;
             uint ca = idx % BK;
-            As[idx] = float16_t(a[(tileRow + ra) * dims.k + kk + ca]);
+            As[idx] = (tileRow + ra < dims.m) ? float16_t(a[(tileRow + ra) * dims.k + kk + ca]) : float16_t(0.0);
 
             uint kb = idx % BK;
             uint nb = idx / BK;
@@ -74,10 +77,17 @@ void main() {
         barrier();
     }
 
-    uint outRow = tileRow + sgRow;
-    uint outCol = tileCol + sgCol;
-    coopMatStore(acc00, c, (outRow + 0u) * dims.n + outCol + 0u, dims.n, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatStore(acc01, c, (outRow + 0u) * dims.n + outCol + 16u, dims.n, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatStore(acc10, c, (outRow + 16u) * dims.n + outCol + 0u, dims.n, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatStore(acc11, c, (outRow + 16u) * dims.n + outCol + 16u, dims.n, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc00, Cs, (sgRow + 0u) * BN + sgCol + 0u, BN, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc01, Cs, (sgRow + 0u) * BN + sgCol + 16u, BN, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc10, Cs, (sgRow + 16u) * BN + sgCol + 0u, BN, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc11, Cs, (sgRow + 16u) * BN + sgCol + 16u, BN, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint i = 0u; i < 32u; ++i) {
+        uint idx = t + i * 128u;
+        uint r = tileRow + idx / BN;
+        uint col = tileCol + idx % BN;
+        if (r < dims.m && col < dims.n) {
+            c[r * dims.n + col] = Cs[idx];
+        }
+    }
 }

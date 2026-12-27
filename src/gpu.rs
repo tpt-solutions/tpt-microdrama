@@ -579,11 +579,12 @@ impl Ops {
     /// `C[rows, out] = A[rows, in] * W[out, in]^T`, where W is raw bf16 (see [`Gpu::upload_bytes`]).
     pub fn gemm(&self, gpu: &Gpu, a: &Buf, rows: usize, w: &Buf, out: usize, inp: usize) -> Result<Buf> {
         let c = gpu.alloc_f32(rows * out)?;
-        // Tensor cores when the shape tiles evenly into 64x64 blocks with k in steps of 16.
+        // Tensor cores when out tiles into 64-column blocks and k is a multiple of 16. A
+        // partial row block at the end is handled in the shader.
         if let Some(k) = &self.gemm_coopmat {
-            if rows % 64 == 0 && out % 64 == 0 && inp % 16 == 0 {
+            if out % 64 == 0 && inp % 16 == 0 {
                 let push = words(&[rows as u32, out as u32, inp as u32]);
-                gpu.dispatch(k, &[a, w, &c], &push, [(out / 64) as u32, (rows / 64) as u32, 1])?;
+                gpu.dispatch(k, &[a, w, &c], &push, [(out / 64) as u32, rows.div_ceil(64) as u32, 1])?;
                 return Ok(c);
             }
         }
@@ -912,21 +913,25 @@ mod tests {
             eprintln!("skipped: no cooperative-matrix support on this device");
             return;
         }
-        let (rows, out, inp) = (128, 192, 256);
-        let x = values(rows * inp, 31);
-        let w: Vec<f32> = values(out * inp, 32)
-            .into_iter()
-            .map(|v| f32::from_bits(v.to_bits() & 0xffff_0000))
-            .collect();
-        let raw: Vec<u8> = w.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect();
-        let xb = g.upload_f32(&x).unwrap();
-        let wb = g.upload_bytes(&raw).unwrap();
-        let yb = ops.gemm(&g, &xb, rows, &wb, out, inp).unwrap();
-        let got = g.download_f32(&yb, rows * out).unwrap();
-        let want = qwen3::linear(&x, rows, &w, out, inp);
-        let (d, m) = max_diff(&got, &want);
-        println!("coopmat gemm: max diff {d:.2e} against magnitude {m:.2}");
-        assert!(d <= 3e-3 * m.max(1.0), "gemm_coopmat: max diff {d} against magnitude {m}");
+        // 128 rows is two full blocks; 75 and 200 leave partial blocks, the case the
+        // 8672-token image sequence needs.
+        for rows in [128usize, 75, 200] {
+            let (out, inp) = (192, 256);
+            let x = values(rows * inp, 31);
+            let w: Vec<f32> = values(out * inp, 32)
+                .into_iter()
+                .map(|v| f32::from_bits(v.to_bits() & 0xffff_0000))
+                .collect();
+            let raw: Vec<u8> = w.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect();
+            let xb = g.upload_f32(&x).unwrap();
+            let wb = g.upload_bytes(&raw).unwrap();
+            let yb = ops.gemm(&g, &xb, rows, &wb, out, inp).unwrap();
+            let got = g.download_f32(&yb, rows * out).unwrap();
+            let want = qwen3::linear(&x, rows, &w, out, inp);
+            let (d, m) = max_diff(&got, &want);
+            println!("coopmat gemm, {rows} rows: max diff {d:.2e} against magnitude {m:.2}");
+            assert!(d <= 3e-3 * m.max(1.0), "gemm_coopmat at {rows} rows: max diff {d} against magnitude {m}");
+        }
     }
 
     #[test]

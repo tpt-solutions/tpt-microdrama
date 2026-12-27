@@ -574,4 +574,37 @@ mod tests {
             assert!(rel32 < 0.005, "relative RMS error {rel32} against float32 activations is too large");
         }
     }
+
+    /// Time for one transformer call at the 1088x1920 frame's length: 68x120 = 8160 image
+    /// tokens and 512 text tokens. Random inputs, so only the time matters here.
+    /// `cargo test --release full_frame_call_timing -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn full_frame_call_timing() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models").join("flux2-klein-4b");
+        let weights_path = dir.join("transformer").join("diffusion_pytorch_model.safetensors");
+        if !weights_path.exists() {
+            eprintln!("skipped: model weights not present");
+            return;
+        }
+        let cfg = TransformerConfig::read(&dir).unwrap();
+        let wh = Header::read(&weights_path).unwrap();
+        let gpu = Gpu::open().unwrap();
+        let ops = Ops::new(&gpu).unwrap();
+        let (gh, gw) = (68usize, 120usize);
+        let n = gh * gw;
+        let hidden: Vec<f32> = (0..n * cfg.in_channels).map(|i| ((i % 97) as f32 - 48.0) / 50.0).collect();
+        let encoder: Vec<f32> = (0..512 * cfg.joint_attention_dim).map(|i| ((i % 89) as f32 - 44.0) / 40.0).collect();
+        let img_ids: Vec<i64> = (0..gh).flat_map(|r| (0..gw).flat_map(move |c| [0, r as i64, c as i64, 0])).collect();
+        let txt_ids: Vec<i64> = (0..512).flat_map(|l| [0, 0, 0, l as i64]).collect();
+        let t0 = std::time::Instant::now();
+        let out = forward(&gpu, &ops, &wh, &cfg, &Inputs { hidden: &hidden, img_ids: &img_ids, encoder: &encoder, txt_ids: &txt_ids, timestep: 0.5 }).unwrap();
+        let (_, peak) = gpu.device_bytes();
+        println!(
+            "transformer call at 8160 image + 512 text tokens: {:.1} s, output {} values, peak device memory {:.2} GiB",
+            t0.elapsed().as_secs_f64(),
+            out.len(),
+            peak as f64 / (1u64 << 30) as f64
+        );
+    }
 }
