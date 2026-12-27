@@ -33,6 +33,7 @@ pub mod unigram;
 pub mod typesetter;
 pub mod wan_dit;
 pub mod wan_sample;
+pub mod wan_pipeline;
 pub mod wan_t5;
 pub mod wan_vae;
 

@@ -355,6 +355,22 @@ impl Vae {
         Ok(out)
     }
 
+    /// Frees the weights, the kernels and the operations.
+    pub fn destroy(self, gpu: &Gpu) {
+        for (_, buf) in self.weights {
+            gpu.free(buf);
+        }
+        self.conv.destroy(gpu);
+        self.rms.destroy(gpu);
+        self.silu.destroy(gpu);
+        self.up2.destroy(gpu);
+        self.interleave.destroy(gpu);
+        self.gemm.destroy(gpu);
+        self.softmax_rows.destroy(gpu);
+        self.cache_update.destroy(gpu);
+        self.ops.destroy(gpu);
+    }
+
     /// Decodes a normalised latent `[16][t][h][w]` to video, one latent frame at a time. The
     /// output is `[3][F][8h][8w]` with F = 1 + 4 (t - 1).
     pub fn decode(&self, gpu: &Gpu, latent: &[f32], t: usize, h: usize, w: usize) -> Result<Video> {
