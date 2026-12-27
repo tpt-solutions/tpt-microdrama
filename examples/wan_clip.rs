@@ -13,6 +13,7 @@
 //!     --fps F        frame rate [16]
 //!     --negative T   negative prompt [empty]
 //!     --solver S     euler or unipc [unipc]
+//!     --shift S      flow time shift [8]
 //!
 //! Prints each stage's time and the peak device memory. The model is read from
 //! `models/wan2.1-t2v-1.3b` in the project directory.
@@ -28,7 +29,7 @@ use tpt_microdrama::{Error, Result};
 fn usage() -> ! {
     eprintln!(
         "usage: wan_clip <prompt> <out.mp4> [--frames N] [--width W] [--height H] [--steps N] \
-         [--guidance G] [--seed S] [--fps F] [--negative T] [--solver euler|unipc]"
+         [--guidance G] [--seed S] [--fps F] [--negative T] [--solver euler|unipc] [--shift S]"
     );
     std::process::exit(2);
 }
@@ -51,6 +52,7 @@ fn main() -> Result<()> {
         seed: 1,
         fps: 16,
         solver: Solver::UniPc,
+        shift: 8.0,
     };
     let mut i = 2;
     while i < args.len() {
@@ -72,6 +74,7 @@ fn main() -> Result<()> {
                     .map_err(|_| Error::Model(format!("--guidance must be a number, got '{value}'")))?
             }
             "--negative" => opts.negative = value.clone(),
+            "--shift" => opts.shift = value.parse().map_err(|_| Error::Model(format!("--shift must be a number, got '{value}'")))?,
             "--solver" => {
                 opts.solver = Solver::parse(&value)
                     .ok_or_else(|| Error::Model(format!("--solver must be euler or unipc, got '{value}'")))?
